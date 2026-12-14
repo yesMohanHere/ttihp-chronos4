@@ -64,14 +64,17 @@ Mapped with Yosys 0.71 directly against the IHP 130nm `sg13g2_stdcell_typ_1p20V_
 
 | Resource | Measured Area / Count | Share of `8x4` Die (`1.225 mm²`) |
 |---|---|---|
-| `4 × RM_IHPSG13_1P_256x32_c2_bm_bist` (IMEM0..3) | `0.198 mm²` (4 KB) | 16.2% |
+| `3 × RM_IHPSG13_1P_256x32_c2_bm_bist` (IMEM0..2) | `0.148 mm²` (3 KB) | 12.1% |
 | `1 × RM_IHPSG13_1P_512x32_c2_bm_bist` (Shared SRAM) | `0.080 mm²` (2 KB) | 6.5% |
-| `4 × chronos4_core` (incl. 8 FIFOs + 4 CRC/Stuffers) | `0.480 mm²` | 39.2% |
+| `3 × chronos4_core` (incl. 6 double-buffered FIFOs + 3 CRC/Stuffers) | `0.296 mm²` | 24.2% |
 | `host_spi` + `shared_bus_trace` + `pin_crossbar` | `0.042 mm²` | 3.4% |
-| **Total Standard Cells** | **`0.490 mm²`** | **40.0% of die (51.7% of open logic sea)** |
-| **Total Silicon Footprint (5 SRAMs + Logic)** | **`0.768 mm²`** | **62.7% total utilization** |
+| **Total Standard Cells** (`~2,310` FFs) | **`0.342 mm²`** | **27.9% of die (36.3% of open logic sea)** |
+| **Total Silicon Footprint (4 SRAMs + Logic)** | **`0.570 mm²`** | **46.5% total utilization** |
 
-Early Yosys per-module profiling caught a major area/timing hotspot before P&R: dynamic pin-indexed `for` loops inside `chronos4_core.v` initially synthesized 66 chained barrel shifters per core (~88K raw 2-input gates). Refactoring to masked shifts and a unified ALU adder cut standard-cell area into the ideal `55.5%` utilization band with ample routing headroom for 60 MHz timing closure.
+Physical design iteration directly informed the final architecture:
+1. Early Yosys profiling caught dynamic pin-indexed loops synthesizing 66 chained barrel shifters/core; unifying them into masked shifts cut area drastically.
+2. LibreLane synthesis logs revealed `AREA 0` / `AREA 3` pre-placement ABC `100k` wireload buffering inserting 36K redundant buffers (`+0.35 mm²`); switching to `SYNTH_STRATEGY: "AREA 2"` with `SYNTH_ABC_BUFFERING: false` cut netlist area nearly in half.
+3. Global Routing on 3-signal-metal SG13CMOS5L (`Metal2`–`Metal4`, with `Metal3` as the sole horizontal layer) showed 4 cores + 5 SRAMs saturating `Metal3` at 146% demand. Right-sizing to **3 full 32-bit VLIW cores + 4 hard SRAMs (5 KB)** with `shram` centered at `(542.88, 514.08)` and double-buffered FIFOs brought standard-cell utilization to **36.3%** for clean, zero-congestion 3-metal routing and full timing closure.
 
 ---
 

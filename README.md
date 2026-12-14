@@ -1,27 +1,27 @@
-# CHRONOS-4: Quad-Core Cycle-Exact VLIW Protocol Emulator ASIC
+# CHRONOS: Tri-Core Cycle-Exact VLIW Protocol Emulator ASIC
 
 [![Tiny Tapeout](https://img.shields.io/badge/Tiny%20Tapeout-IHP%20130nm%20CMOS5L%20(8x4)-blue)](https://tinytapeout.com/)
 [![Protocols](https://img.shields.io/badge/Protocols-UART%20%7C%20SPI%20%7C%20I2C%20%7C%20USB--LS%20%7C%2010BASE--T%20%7C%20CAN%20%7C%20JTAG-brightgreen)](#verified-protocols--firmware)
 [![Verification](https://img.shields.io/badge/Verified-10%2F10%20Cocotb%20%7C%204%2F4%20Formal%20SBY%20%7C%200%20Lint-success)](docs/VERIFICATION.md)
 
-**CHRONOS-4** is an open-source, fully reprogrammable **quad-core 32-bit VLIW protocol emulator ASIC** designed for the [Jane Street Protocol Emulator ASIC Competition](https://blog.janestreet.com/protocol-emulator-asic-competition/) on **IHP 130nm SG13CMOS5L** (`8x4` Tiny Tapeout tiles, `1.225 mm²`, `60 MHz`).
+**CHRONOS** (`tt_um_chronos4`) is an open-source, fully reprogrammable **tri-core 32-bit VLIW protocol emulator ASIC** designed for the [Jane Street Protocol Emulator ASIC Competition](https://blog.janestreet.com/protocol-emulator-asic-competition/) on **IHP 130nm SG13CMOS5L** (`8x4` Tiny Tapeout tiles, `1.225 mm²`, `50 MHz` slow-corner sign-off / `60+ MHz` typical).
 
-Zero protocols are hardcoded in silicon. Instead, CHRONOS-4 packs **4 independent cycle-exact VLIW cores**, **6 KB of hard IHP SRAM (5 macros)**, **per-core programmable CRC/LFSR + bit-stuffing engines**, **fractional NCO DPLLs**, a **programmable pin crossbar**, **cross-core FIFO mailboxes**, and a **512-sample hardware-triggered logic analyzer** onto a single `8x4` die.
+Zero protocols are hardcoded in silicon. Instead, CHRONOS packs **3 independent cycle-exact VLIW cores**, **5 KB of hard IHP SRAM (4 macros)**, **per-core programmable CRC/LFSR + bit-stuffing engines**, **fractional NCO DPLLs**, a **programmable pin crossbar**, **cross-core FIFO mailboxes**, and a **512-sample hardware-triggered logic analyzer** onto a single `8x4` die.
 
 ---
 
 ## Highlights
 
-- **4 Independent 32-Bit VLIW Cores (`IF`→`EX`, 60 MHz):** Every instruction executes a main op + 4-bit parallel **Side-Set** (pins, open-drain `OE`, or differential `D+/D-`/`SE0`) + parallel **AUX** (live CRC/bit-stuffer step or event pulse) + 5-bit **DELAY** (`0..31` cycles) in a single cycle.
-- **Zero-Overhead Hardware Loops & 4-Deep Call Stack:** `LOOP` wraps `IF` with **0 cycle penalty** (1-inst, 2-inst, N-inst, and infinite loops), achieving **gapless 10.000 Mbps 10BASE-T Ethernet** (exact 6.000 cycles/bit at 60 MHz).
-- **6 KB Hard IHP SRAM (5 PDN-Aligned Macros):**
-  - `4 × RM_IHPSG13_1P_256x32_c2_bm_bist` — dedicated 256×32-bit instruction SRAM per core (zero fetch contention).
-  - `1 × RM_IHPSG13_1P_512x32_c2_bm_bist` — 2 KB byte-masked shared SRAM for full 1,518-byte Ethernet frames, USB descriptors, inter-core queues, and 512-sample logic-analyzer waveforms.
+- **3 Independent 32-Bit VLIW Cores (`IF`→`EX`):** Every instruction executes a main op + 4-bit parallel **Side-Set** (pins, open-drain `OE`, or differential `D+/D-`/`SE0`) + parallel **AUX** (live CRC/bit-stuffer step or event pulse) + 5-bit **DELAY** (`0..31` cycles) in a single cycle.
+- **Zero-Overhead Hardware Loops & Hardware Call Stack:** `LOOP` wraps `IF` with **0 cycle penalty** (1-inst, 2-inst, N-inst, and infinite loops), achieving **gapless 10.000 Mbps 10BASE-T Ethernet** (exact 6.000 cycles/bit at 60 MHz).
+- **5 KB Hard IHP SRAM (4 PDN-Aligned Macros):**
+  - `3 × RM_IHPSG13_1P_256x32_c2_bm_bist` — dedicated 256×32-bit instruction SRAM per core (zero fetch contention).
+  - `1 × RM_IHPSG13_1P_512x32_c2_bm_bist` — 2 KB byte-masked shared SRAM centered at top-mid for full 1,518-byte Ethernet frames, USB descriptors, inter-core queues, and 512-sample logic-analyzer waveforms.
 - **General-Purpose PHY Primitives (Per Core):**
   - Programmable 1–32 bit **CRC/LFSR** (IEEE 802.3 CRC-32, USB CRC-5/16, CAN CRC-15, CRC-16-CCITT, PRBS).
   - Configurable **Bit-Stuffing Monitor** (`ones-only` for USB/HDLC, `identical-bits` for CAN).
   - **Edge-Synced Wait with Timeout (`WAIT_ANY_TMO`)** & **Fractional 16-bit NCO with `AUTO_SNAP`**.
-- **65.6% Balanced `8x4` Silicon Utilization:** `0.278 mm²` (5 hard SRAMs) + `0.526 mm²` (`38,399` IHP 130nm standard cells, `3,858` FFs) = **55.5%** utilization of the open logic sea.
+- **Routable `8x4` 3-Metal CMOS5L Footprint:** `0.228 mm²` (4 hard SRAMs) + `0.342 mm²` standard cells (`~36.3%` of open logic sea, `46.5%` total die) engineered specifically for zero-congestion routing on CMOS5L's 3 signal metal layers (`Metal2`–`Metal4`).
 
 ---
 

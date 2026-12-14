@@ -1,9 +1,9 @@
 # Tiny Tapeout project information
 project:
-  title:        "CHRONOS-4: Quad-Core VLIW Protocol Emulator ASIC"
+  title:        "CHRONOS: Tri-Core VLIW Protocol Emulator ASIC"
   author:       "yesMohanHere"
   discord:      ""
-  description:  "4-core cycle-exact 32-bit VLIW protocol emulator with 6 KB hard SRAM, programmable CRC/bit-stuffer, NCO DPLL, pin crossbar, and logic-analyzer trace"
+  description:  "3-core cycle-exact 32-bit VLIW protocol emulator with 5 KB hard SRAM, programmable CRC/bit-stuffer, NCO DPLL, pin crossbar, and logic-analyzer trace"
   language:     "Verilog"
   clock_hz:     50000000
 

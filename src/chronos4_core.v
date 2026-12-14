@@ -150,18 +150,18 @@ module chronos4_core #(
     // ========================================================================
     wire [31:0] tx_fifo_dout;
     wire        tx_fifo_empty, tx_fifo_full;
-    wire [2:0]  tx_fifo_level;
+    wire [1:0]  tx_fifo_level;
 
     wire [31:0] rx_fifo_dout;
     wire        rx_fifo_empty, rx_fifo_full;
-    wire [2:0]  rx_fifo_level;
+    wire [1:0]  rx_fifo_level;
 
     wire core_fifo_flush;
     wire core_tx_pop;
     wire core_rx_push;
     wire [31:0] core_rx_din;
 
-    fifo_sync #(.WIDTH(32), .DEPTH_LOG2(2)) u_tx_fifo (
+    fifo_sync #(.WIDTH(32), .DEPTH_LOG2(1)) u_tx_fifo (
         .clk   (clk),
         .rst_n (!active_rst),
         .flush (core_fifo_flush),
@@ -174,7 +174,7 @@ module chronos4_core #(
         .level (tx_fifo_level)
     );
 
-    fifo_sync #(.WIDTH(32), .DEPTH_LOG2(2)) u_rx_fifo (
+    fifo_sync #(.WIDTH(32), .DEPTH_LOG2(1)) u_rx_fifo (
         .clk   (clk),
         .rst_n (!active_rst),
         .flush (core_fifo_flush),
@@ -189,10 +189,9 @@ module chronos4_core #(
 
     assign ext_rx_rdata = rx_fifo_dout;
     assign fifo_status  = {
-        tx_fifo_full, tx_fifo_empty, tx_fifo_level[1:0],
-        rx_fifo_full, rx_fifo_empty, rx_fifo_level[1:0]
+        tx_fifo_full, tx_fifo_empty, tx_fifo_level,
+        rx_fifo_full, rx_fifo_empty, rx_fifo_level
     };
-    wire _unused_fifo_hi = &{tx_fifo_level[2], rx_fifo_level[2], 1'b0};
 
     // ========================================================================
     // Programmable CRC / Bit-Stuffer Engine
@@ -606,26 +605,82 @@ module chronos4_core #(
                              (bus_rd_byte_off == 2'd2) ? bus_rdata[23:16] :
                                                          bus_rdata[31:24];
 
-    // Pre-decoded masks (tiny LUTs instead of chained barrel shifters!)
+    // Unified pre-shift masks (ONE barrel shift for cfg_out_base instead of 8!)
     wire [14:0] out_pin_1hot = (out_pin_idx < 4'd15) ? (15'd1 << out_pin_idx) : 15'd0;
     wire [7:0]  oe_pin_1hot  = (out_pin_idx < 4'd8)  ? (8'd1  << out_pin_idx[2:0]) : 8'd0;
     wire [7:0]  out_wmask8   = (imm8[3:0] >= 4'd8)   ? 8'hFF : ((8'd1 << imm8[2:0]) - 8'd1);
-    wire [14:0] out_base_m2  = (cfg_out_base < 4'd14) ? (15'd3 << cfg_out_base) : 15'd0;
     wire        out_base_bit = (cfg_out_base < 4'd15) ? core_out[cfg_out_base] : 1'b0;
+
+    // Select 8-bit unshifted value & mask for cfg_out_base-aligned ops, then shift ONCE!
+    reg        use_base_shift_out;
+    reg        use_base_shift_oe;
+    reg  [7:0] base_val8;
+    reg  [7:0] base_mask8;
+
+    always @(*) begin
+        use_base_shift_out = 1'b0;
+        use_base_shift_oe  = 1'b0;
+        base_val8          = 8'd0;
+        base_mask8         = 8'd0;
+        if (op == `OP_OUT) begin
+            case (sub)
+                `OUT_REG: begin
+                    use_base_shift_out = 1'b1;
+                    base_val8          = val_rs[7:0] & out_wmask8;
+                    base_mask8         = out_wmask8;
+                end
+                `OUT_OE_REG: begin
+                    use_base_shift_oe  = 1'b1;
+                    base_val8          = val_rs[7:0] & out_wmask8;
+                    base_mask8         = out_wmask8;
+                end
+                `OUT_LAST_DIFF: begin
+                    use_base_shift_out = (cfg_out_base < 4'd14);
+                    base_val8          = {6'd0, ~(last_tx_bit ^ imm8[0]), (last_tx_bit ^ imm8[0])};
+                    base_mask8         = 8'h03;
+                end
+                `OUT_DIFF_TOG: begin
+                    use_base_shift_out = (cfg_out_base < 4'd14);
+                    base_val8          = {6'd0, out_base_bit, ~out_base_bit};
+                    base_mask8         = 8'h03;
+                end
+                `OUT_DIFF_SET: begin
+                    use_base_shift_out = (cfg_out_base < 4'd14);
+                    base_val8          = {6'd0, imm8[1:0]};
+                    base_mask8         = 8'h03;
+                end
+                default: ;
+            endcase
+        end else if (op == `OP_SHOUT) begin
+            case (sub[2:1])
+                2'b01: begin
+                    use_base_shift_out = (cfg_out_base < 4'd14);
+                    base_val8          = {6'd0, ~(shout_bit ^ imm8[4]), (shout_bit ^ imm8[4])};
+                    base_mask8         = 8'h03;
+                end
+                2'b11: begin
+                    use_base_shift_out = (shout_bit == 1'b0) && (cfg_out_base < 4'd14);
+                    base_val8          = {6'd0, out_base_bit, ~out_base_bit};
+                    base_mask8         = 8'h03;
+                end
+                default: ;
+            endcase
+        end
+    end
+
+    wire [14:0] base_val_sh  = ({7'd0, base_val8})  << cfg_out_base;
+    wire [14:0] base_mask_sh = ({7'd0, base_mask8}) << cfg_out_base;
 
     reg [14:0] main_out_mask;
     reg [14:0] main_out_val;
     reg [7:0]  main_oe_mask;
     reg [7:0]  main_oe_val;
 
-    wire [14:0] shifted_rs_out = ({7'd0, val_rs[7:0] & out_wmask8}) << cfg_out_base;
-    wire [14:0] shifted_wm_out = ({7'd0, out_wmask8}) << cfg_out_base;
-
     always @(*) begin
-        main_out_mask = 15'd0;
-        main_out_val  = 15'd0;
-        main_oe_mask  = 8'd0;
-        main_oe_val   = 8'd0;
+        main_out_mask = use_base_shift_out ? base_mask_sh : 15'd0;
+        main_out_val  = use_base_shift_out ? base_val_sh  : 15'd0;
+        main_oe_mask  = use_base_shift_oe  ? base_mask_sh[7:0] : 8'd0;
+        main_oe_val   = use_base_shift_oe  ? base_val_sh[7:0]  : 8'd0;
 
         if (op == `OP_OUT) begin
             case (sub)
@@ -637,63 +692,29 @@ module chronos4_core #(
                     main_oe_mask  = oe_pin_1hot;
                     main_oe_val   = imm8[4] ? oe_pin_1hot : 8'd0;
                 end
-                `OUT_REG: begin
-                    main_out_mask = shifted_wm_out;
-                    main_out_val  = shifted_rs_out;
-                end
-                `OUT_OE_REG: begin
-                    main_oe_mask  = shifted_wm_out[7:0];
-                    main_oe_val   = shifted_rs_out[7:0];
-                end
-                `OUT_LAST_DIFF: begin
-                    main_out_mask = out_base_m2;
-                    main_out_val  = {13'd0, ~(last_tx_bit ^ imm8[0]), (last_tx_bit ^ imm8[0])} << cfg_out_base;
-                end
                 `OUT_TOGGLE: begin
                     main_out_mask = out_pin_1hot;
                     main_out_val  = (~core_out) & out_pin_1hot;
                 end
-                `OUT_DIFF_TOG: begin
-                    main_out_mask = out_base_m2;
-                    main_out_val  = {13'd0, out_base_bit, ~out_base_bit} << cfg_out_base;
-                end
-                `OUT_DIFF_SET: begin
-                    main_out_mask = out_base_m2;
-                    main_out_val  = {13'd0, imm8[1:0]} << cfg_out_base;
-                end
                 default: ;
             endcase
         end else if (op == `OP_SHOUT) begin
-            case (sub[2:1])
-                2'b00: begin
-                    main_out_mask = out_pin_1hot;
-                    main_out_val  = shout_bit ? out_pin_1hot : 15'd0;
-                end
-                2'b01: begin
-                    main_out_mask = out_base_m2;
-                    main_out_val  = {13'd0, ~(shout_bit ^ imm8[4]), (shout_bit ^ imm8[4])} << cfg_out_base;
-                end
-                2'b10: begin
-                    main_oe_mask  = oe_pin_1hot;
-                    main_oe_val   = (~shout_bit) ? oe_pin_1hot : 8'd0;
-                end
-                2'b11: begin
-                    if (shout_bit == 1'b0) begin
-                        main_out_mask = out_base_m2;
-                        main_out_val  = {13'd0, out_base_bit, ~out_base_bit} << cfg_out_base;
-                    end
-                end
-            endcase
+            if (sub[2:1] == 2'b00) begin
+                main_out_mask = out_pin_1hot;
+                main_out_val  = shout_bit ? out_pin_1hot : 15'd0;
+            end else if (sub[2:1] == 2'b10) begin
+                main_oe_mask  = oe_pin_1hot;
+                main_oe_val   = (~shout_bit) ? oe_pin_1hot : 8'd0;
+            end
         end
     end
 
-    // Parallel Side-Set masked shift
+    // Parallel Side-Set: ONE shift for mask and ONE shift for val!
     wire [3:0] side_wmask4 = (cfg_side_width >= 3'd4) ? 4'hF : ((4'd1 << cfg_side_width[1:0]) - 4'd1);
-    wire [14:0] side_raw_m = cfg_side_diff ? ((cfg_side_base < 4'd14) ? (15'd3 << cfg_side_base) : 15'd0)
-                                           : ({11'd0, side_wmask4} << cfg_side_base);
-    wire [1:0]  side_diff_v = side_v[1] ? 2'b00 : {~side_v[0], side_v[0]};
-    wire [14:0] side_raw_v = cfg_side_diff ? ({13'd0, side_diff_v} << cfg_side_base)
-                                           : ({11'd0, (side_v & side_wmask4)} << cfg_side_base);
+    wire [3:0] side_m4     = cfg_side_diff ? ((cfg_side_base < 4'd14) ? 4'h3 : 4'h0) : side_wmask4;
+    wire [3:0] side_v4     = cfg_side_diff ? (side_v[1] ? 4'h0 : {2'b00, ~side_v[0], side_v[0]}) : (side_v & side_wmask4);
+    wire [14:0] side_raw_m = {11'd0, side_m4} << cfg_side_base;
+    wire [14:0] side_raw_v = {11'd0, side_v4} << cfg_side_base;
 
     wire [14:0] side_out_mask = (side_en && (cfg_side_diff || !cfg_side_is_oe)) ? side_raw_m : 15'd0;
     wire [14:0] side_out_val  = (side_en && (cfg_side_diff || !cfg_side_is_oe)) ? side_raw_v : 15'd0;

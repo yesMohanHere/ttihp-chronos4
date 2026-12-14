@@ -1,10 +1,10 @@
 ## How it works
 
-**CHRONOS-4** is an open-source, quad-core, cycle-exact 32-bit VLIW protocol emulator ASIC designed for the Jane Street Protocol Emulator ASIC Competition on IHP 130nm SG13CMOS5L (`8x4` Tiny Tapeout tiles, `1.225 mm²`, `60 MHz`).
+**CHRONOS** (`tt_um_chronos4`) is an open-source, tri-core, cycle-exact 32-bit VLIW protocol emulator ASIC designed for the Jane Street Protocol Emulator ASIC Competition on IHP 130nm SG13CMOS5L (`8x4` Tiny Tapeout tiles, `1.225 mm²`, `50 MHz` slow-corner sign-off / `60+ MHz` typical).
 
-Instead of hardcoding fixed UART/SPI/I2C blocks, CHRONOS-4 combines **four independent 2-stage (`IF`→`EX`) 32-bit VLIW protocol engines**, **6 KB of hard IHP SRAM (5 macros)**, and general-purpose physical-layer hardware primitives so any serial or packet protocol can be implemented in firmware post-fabrication:
+Instead of hardcoding fixed UART/SPI/I2C blocks, CHRONOS combines **three independent 2-stage (`IF`→`EX`) 32-bit VLIW protocol engines**, **5 KB of hard IHP SRAM (4 macros)**, and general-purpose physical-layer hardware primitives so any serial or packet protocol can be implemented in firmware post-fabrication:
 
-- **4 × `RM_IHPSG13_1P_256x32_c2_bm_bist` Dedicated Instruction SRAMs (4 KB total):** 256 × 32-bit VLIW instructions per core with zero fetch contention.
+- **3 × `RM_IHPSG13_1P_256x32_c2_bm_bist` Dedicated Instruction SRAMs (3 KB total):** 256 × 32-bit VLIW instructions per core with zero fetch contention.
 - **1 × `RM_IHPSG13_1P_512x32_c2_bm_bist` Shared Packet / Descriptor / Trace SRAM (2 KB):** Byte-masked (`A_BM`) shared buffer large enough for a full 1,518-byte Ethernet frame, USB descriptors, inter-core packet queues, or a 512-sample × 32-bit hardware logic-analyzer trace.
 - **32-Bit VLIW Parallel Execution:** Every instruction simultaneously performs a main operation (ALU, shift, pin I/O, wait, branch, FIFO, or shared-bus access), a 4-bit parallel **Side-Set** (driving `VOUT`, open-drain `VOE`, or differential `D+/D-`/`SE0`), an **AUX** trigger (stepping the per-core programmable CRC/LFSR + bit-stuffer or pulsing a cross-core event), and a 5-bit exact cycle **DELAY** (`0..31` cycles).
 - **Zero-Overhead Hardware Loops & 4-Deep Call Stack:** `LOOP` redirects `IF` with 0 branch bubbles (even for 1- and 2-instruction loops), enabling gapless **10.000 Mbps 10BASE-T Ethernet** (6 cycles/bit at 60 MHz) and **10–30 MHz SPI**.

@@ -291,20 +291,21 @@ def generate_random_program(seed: int, n_ops: int = 40) -> Tuple[List[int], List
             lines.append(f"addi r0, {rng.randint(1, 31)}")
             lines.append(f"{lbl}: nop")
 
-    # Push final architectural fingerprint (R0, R1, R2, CRC_FINAL) to RX FIFO!
+    # Store final architectural fingerprint (R0, R1, R2, CRC_FINAL) to Shared SRAM [0x1F0..0x1F3]
     lines.extend([
-        "push r0",
-        "push r1",
-        "push r2",
-        "mov_crc r3",
-        "push r3",
+        "mov32 r3, 0x1F0",
+        "stw r0, r3, 0",
+        "stw r1, r3, 1",
+        "stw r2, r3, 2",
+        "mov_crc r0",
+        "stw r0, r3, 3",
         "halt",
     ])
     words = assemble("\n".join(lines))
     golden = GoldenCore(words)
-    expected = golden.run(max_steps=5000)
-    assert golden.halted and len(expected) == 4
-    return words, expected
+    golden.run(max_steps=5000)
+    assert golden.halted
+    return words, golden.shram[0x1F0:0x1F4]
 
 
 if __name__ == "__main__":

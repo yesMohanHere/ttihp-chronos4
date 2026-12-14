@@ -1,7 +1,7 @@
 {
-  "//": "CHRONOS-4 Tiny Tapeout 8x4 IHP SG13CMOS5L LibreLane Configuration",
+  "//": "CHRONOS-3 Tiny Tapeout 8x4 IHP SG13CMOS5L LibreLane Configuration",
 
-  "PL_TARGET_DENSITY_PCT": 70,
+  "PL_TARGET_DENSITY_PCT": 60,
   "GPL_CELL_PADDING": 1,
   "DPL_CELL_PADDING": 0,
   "PL_MAX_DISPLACEMENT_X": 800,
@@ -23,7 +23,7 @@
   "LINTER_INCLUDE_PDK_MODELS": 1,
   "CLOCK_PORT": "clk",
 
-  "//": "======== 5 x IHP SRAM Macros (4x 256x32 IMEM + 1x 512x32 Shared SRAM = 6 KB) ========",
+  "//": "======== 4 x IHP SRAM Macros (3x 256x32 IMEM + 1x 512x32 Shared SRAM = 5 KB) ========",
   "meta": {
     "flow": "Classic",
     "substituting_steps": { "+OpenROAD.GeneratePDN": "Project.ExtendPowerStripes" }
@@ -32,10 +32,9 @@
   "MACROS": {
     "RM_IHPSG13_1P_256x32_c2_bm_bist": {
       "instances": {
-        "imem0": { "location": [3.36,    3.78],   "orientation": "FS" },
-        "imem1": { "location": [542.88,  3.78],   "orientation": "FS" },
-        "imem2": { "location": [542.88,  585.90], "orientation": "N"  },
-        "imem3": { "location": [1217.28, 585.90], "orientation": "N"  }
+        "imem0": { "location": [3.36,    3.78], "orientation": "FS" },
+        "imem1": { "location": [542.88,  3.78], "orientation": "FS" },
+        "imem2": { "location": [1082.40, 3.78], "orientation": "FS" }
       },
       "gds": ["pdk_dir::libs.ref/sg13cmos5l_sram/gds/RM_IHPSG13_1P_256x32_c2_bm_bist.gds"],
       "lef": ["pdk_dir::libs.ref/sg13cmos5l_sram/lef/RM_IHPSG13_1P_256x32_c2_bm_bist.lef"],
@@ -47,7 +46,7 @@
     },
     "RM_IHPSG13_1P_512x32_c2_bm_bist": {
       "instances": {
-        "shram": { "location": [1217.28, 3.78], "orientation": "FS" }
+        "shram": { "location": [542.88, 514.08], "orientation": "N" }
       },
       "gds": ["pdk_dir::libs.ref/sg13cmos5l_sram/gds/RM_IHPSG13_1P_512x32_c2_bm_bist.gds"],
       "lef": ["pdk_dir::libs.ref/sg13cmos5l_sram/lef/RM_IHPSG13_1P_512x32_c2_bm_bist.lef"],
@@ -66,8 +65,6 @@
     "imem1 VPWR VGND VDDARRAY! VSS!",
     "imem2 VPWR VGND VDD! VSS!",
     "imem2 VPWR VGND VDDARRAY! VSS!",
-    "imem3 VPWR VGND VDD! VSS!",
-    "imem3 VPWR VGND VDDARRAY! VSS!",
     "shram VPWR VGND VDD! VSS!",
     "shram VPWR VGND VDDARRAY! VSS!"
   ],
