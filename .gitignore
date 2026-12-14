@@ -1,0 +1,14 @@
+test/sim_build/
+test/results.xml
+test/*.fst
+test/*.vcd
+test/__pycache__/
+tools/__pycache__/
+formal/*_prove/
+formal/*_cover/
+*.log
+__pycache__/
+.DS_Store
+scripts/env.sh
+
+*.sqlite

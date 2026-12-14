@@ -1,0 +1,16 @@
+[tasks]
+prove
+
+[options]
+mode prove
+depth 10
+
+[engines]
+smtbmc bitwuzla
+
+[script]
+read -formal crc_stuffer.v
+prep -top crc_stuffer
+
+[files]
+../src/crc_stuffer.v

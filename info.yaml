@@ -1,0 +1,56 @@
+# Tiny Tapeout project information
+project:
+  title:        "CHRONOS-4: Quad-Core VLIW Protocol Emulator ASIC"
+  author:       "yesMohanHere"
+  discord:      ""
+  description:  "4-core cycle-exact 32-bit VLIW protocol emulator with 6 KB hard SRAM, programmable CRC/bit-stuffer, NCO DPLL, pin crossbar, and logic-analyzer trace"
+  language:     "Verilog"
+  clock_hz:     60000000
+
+  # 8x4 tiles on IHP SG13CMOS5L (1724.16 x 710.64 um)
+  tiles: "8x4"
+
+  top_module:  "tt_um_chronos4"
+
+  source_files:
+    - "sram_bb.v"
+    - "fifo_sync.v"
+    - "crc_stuffer.v"
+    - "pin_crossbar.v"
+    - "chronos4_core.v"
+    - "shared_bus_trace.v"
+    - "host_spi.v"
+    - "project.v"
+
+pinout:
+  # Inputs
+  ui[0]: "HOST_SCLK (Host SPI Clock)"
+  ui[1]: "HOST_MOSI (Host SPI Data In)"
+  ui[2]: "HOST_CS_N (Host SPI Chip Select, active low)"
+  ui[3]: "PROTO_IN[0] (VIN[8])"
+  ui[4]: "PROTO_IN[1] (VIN[9])"
+  ui[5]: "PROTO_IN[2] (VIN[10])"
+  ui[6]: "PROTO_IN[3] (VIN[11])"
+  ui[7]: "PROTO_IN[4] (VIN[12])"
+
+  # Outputs
+  uo[0]: "HOST_MISO (Host SPI Data Out)"
+  uo[1]: "PROTO_OUT[0] (VOUT[8])"
+  uo[2]: "PROTO_OUT[1] (VOUT[9])"
+  uo[3]: "PROTO_OUT[2] (VOUT[10])"
+  uo[4]: "PROTO_OUT[3] (VOUT[11])"
+  uo[5]: "PROTO_OUT[4] (VOUT[12])"
+  uo[6]: "PROTO_OUT[5] (VOUT[13])"
+  uo[7]: "PROTO_OUT[6] (VOUT[14])"
+
+  # Bidirectional pins
+  uio[0]: "PROTO_IO[0] (VIN[0]/VOUT[0]/VOE[0])"
+  uio[1]: "PROTO_IO[1] (VIN[1]/VOUT[1]/VOE[1])"
+  uio[2]: "PROTO_IO[2] (VIN[2]/VOUT[2]/VOE[2])"
+  uio[3]: "PROTO_IO[3] (VIN[3]/VOUT[3]/VOE[3])"
+  uio[4]: "PROTO_IO[4] (VIN[4]/VOUT[4]/VOE[4])"
+  uio[5]: "PROTO_IO[5] (VIN[5]/VOUT[5]/VOE[5])"
+  uio[6]: "PROTO_IO[6] (VIN[6]/VOUT[6]/VOE[6])"
+  uio[7]: "PROTO_IO[7] (VIN[7]/VOUT[7]/VOE[7])"
+
+yaml_version: 6

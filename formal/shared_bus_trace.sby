@@ -1,0 +1,17 @@
+[tasks]
+prove
+
+[options]
+mode prove
+depth 10
+
+[engines]
+smtbmc bitwuzla
+
+[script]
+read -formal -I. shared_bus_trace.v
+prep -top shared_bus_trace
+
+[files]
+../src/shared_bus_trace.v
+../src/chronos4_defs.vh

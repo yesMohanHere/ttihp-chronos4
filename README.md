@@ -1,0 +1,72 @@
+# CHRONOS-4: Quad-Core Cycle-Exact VLIW Protocol Emulator ASIC
+
+[![Tiny Tapeout](https://img.shields.io/badge/Tiny%20Tapeout-IHP%20130nm%20CMOS5L%20(8x4)-blue)](https://tinytapeout.com/)
+[![Protocols](https://img.shields.io/badge/Protocols-UART%20%7C%20SPI%20%7C%20I2C%20%7C%20USB--LS%20%7C%2010BASE--T%20%7C%20CAN%20%7C%20JTAG-brightgreen)](#verified-protocols--firmware)
+[![Verification](https://img.shields.io/badge/Verified-10%2F10%20Cocotb%20%7C%204%2F4%20Formal%20SBY%20%7C%200%20Lint-success)](docs/VERIFICATION.md)
+
+**CHRONOS-4** is an open-source, fully reprogrammable **quad-core 32-bit VLIW protocol emulator ASIC** designed for the [Jane Street Protocol Emulator ASIC Competition](https://blog.janestreet.com/protocol-emulator-asic-competition/) on **IHP 130nm SG13CMOS5L** (`8x4` Tiny Tapeout tiles, `1.225 mm²`, `60 MHz`).
+
+Zero protocols are hardcoded in silicon. Instead, CHRONOS-4 packs **4 independent cycle-exact VLIW cores**, **6 KB of hard IHP SRAM (5 macros)**, **per-core programmable CRC/LFSR + bit-stuffing engines**, **fractional NCO DPLLs**, a **programmable pin crossbar**, **cross-core FIFO mailboxes**, and a **512-sample hardware-triggered logic analyzer** onto a single `8x4` die.
+
+---
+
+## Highlights
+
+- **4 Independent 32-Bit VLIW Cores (`IF`→`EX`, 60 MHz):** Every instruction executes a main op + 4-bit parallel **Side-Set** (pins, open-drain `OE`, or differential `D+/D-`/`SE0`) + parallel **AUX** (live CRC/bit-stuffer step or event pulse) + 5-bit **DELAY** (`0..31` cycles) in a single cycle.
+- **Zero-Overhead Hardware Loops & 4-Deep Call Stack:** `LOOP` wraps `IF` with **0 cycle penalty** (1-inst, 2-inst, N-inst, and infinite loops), achieving **gapless 10.000 Mbps 10BASE-T Ethernet** (exact 6.000 cycles/bit at 60 MHz).
+- **6 KB Hard IHP SRAM (5 PDN-Aligned Macros):**
+  - `4 × RM_IHPSG13_1P_256x32_c2_bm_bist` — dedicated 256×32-bit instruction SRAM per core (zero fetch contention).
+  - `1 × RM_IHPSG13_1P_512x32_c2_bm_bist` — 2 KB byte-masked shared SRAM for full 1,518-byte Ethernet frames, USB descriptors, inter-core queues, and 512-sample logic-analyzer waveforms.
+- **General-Purpose PHY Primitives (Per Core):**
+  - Programmable 1–32 bit **CRC/LFSR** (IEEE 802.3 CRC-32, USB CRC-5/16, CAN CRC-15, CRC-16-CCITT, PRBS).
+  - Configurable **Bit-Stuffing Monitor** (`ones-only` for USB/HDLC, `identical-bits` for CAN).
+  - **Edge-Synced Wait with Timeout (`WAIT_ANY_TMO`)** & **Fractional 16-bit NCO with `AUTO_SNAP`**.
+- **65.6% Balanced `8x4` Silicon Utilization:** `0.278 mm²` (5 hard SRAMs) + `0.526 mm²` (`38,399` IHP 130nm standard cells, `3,858` FFs) = **55.5%** utilization of the open logic sea.
+
+---
+
+## Verified Protocols & Firmware
+
+All firmware lives in [`firmware/`](firmware/) and assembles with [`tools/chronos_asm.py`](tools/chronos_asm.py):
+
+| Protocol | Firmware | Size | Key Hardware Primitives Used |
+|---|---|---|---|
+| **UART TX & RX (Full-Duplex)** | [`uart_tx.asm`](firmware/uart_tx.asm), [`uart_rx.asm`](firmware/uart_rx.asm) | 11 / 10 inst | Fractional 16-bit NCO, `WAIT_FALL` + `AUTO_SNAP` |
+| **SPI Master (Modes 0–3, 10+ MHz)** | [`spi_master.asm`](firmware/spi_master.asm) | 8 inst | `LOOP_8`, parallel `side(SCK, CS_N)`, live `aux(tx/rx)` CRC |
+| **I2C Controller (Open-Drain)** | [`i2c_controller.asm`](firmware/i2c_controller.asm) | 27 inst | `SIDE_IS_OE=1` open-drain `VOE`, `WAIT_HIGH` clock stretching, `CALL`/`RET` |
+| **Low-Speed USB (1.5 Mbps)** | [`usb_ls_tx.asm`](firmware/usb_ls_tx.asm), [`usb_ls_rx.asm`](firmware/usb_ls_rx.asm) | 52 / 38 inst | Differential NRZI (`SHOUT_LSB_NRZI`), 6-ones bit-stuffing (`JSTUFF`), USB CRC-16, SE0 EOP |
+| **10BASE-T Ethernet (10.000 Mbps)** | [`eth10b_tx.asm`](firmware/eth10b_tx.asm), [`eth10b_rx.asm`](firmware/eth10b_rx.asm) | 29 / 20 inst | 6.000 cycles/bit Manchester, `AUTO-PULL`/`AUTO-PUSH`, `WAIT_ANY_TMO`, IEEE 802.3 CRC-32 |
+| **CAN Bus TX** | [`can_tx.asm`](firmware/can_tx.asm) | 25 inst | 5-identical-bit stuffing (`stuff_mode=1`), MSB-first CAN CRC-15 |
+| **JTAG TAP Master** | [`jtag_master.asm`](firmware/jtag_master.asm) | 16 inst | Parallel `side(TCK)`, simultaneous TMS/TDI/TDO shifting |
+| **Multi-Core Bridge + Logic Analyzer** | [`bridge_and_trace.asm`](firmware/bridge_and_trace.asm) | 17 inst | Cross-core FIFO mailboxes, 2 KB Shared SRAM logging, `TRIG_TRACE` 512-sample capture |
+
+---
+
+## Documentation
+
+- [**Architecture, ISA, Floorplan & Host SPI Spec**](docs/ARCHITECTURE.md)
+- [**Verification Methodology, Formal Proofs & Area Analysis**](docs/VERIFICATION.md)
+- [**Tiny Tapeout Datasheet**](docs/info.md)
+
+---
+
+## Quick Start (Assemble, Simulate, Formally Verify)
+
+```bash
+# 1. Assemble any firmware program
+python3 tools/chronos_asm.py firmware/eth10b_tx.asm
+
+# 2. Run all 10 cocotb tests (UART, SPI, I2C, USB-LS, 10BASE-T, CAN, JTAG, Bridge+Trace, Differential Fuzz)
+make -C test
+
+# 3. Run all 4 SymbiYosys formal verification proofs (k-induction + cover)
+cd formal
+sby -f fifo_sync.sby && sby -f pin_crossbar.sby && sby -f shared_bus_trace.sby && sby -f crc_stuffer.sby
+
+# 4. Strict static lint
+verilator --lint-only -Wall -Isrc src/*.v --top-module tt_um_chronos4
+```
+
+## License
+
+Apache-2.0 (see [LICENSE](LICENSE)). IHP SRAM behavioral models and PDN stripe plugins are used under Apache-2.0 from IHP-Open-PDK and Tiny Tapeout.
