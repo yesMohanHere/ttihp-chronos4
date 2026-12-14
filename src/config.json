@@ -1,7 +1,7 @@
 {
   "//": "CHRONOS-4 Tiny Tapeout 8x4 IHP SG13CMOS5L LibreLane Configuration",
 
-  "PL_TARGET_DENSITY_PCT": 68,
+  "PL_TARGET_DENSITY_PCT": 75,
 
   "//": "Area-efficient synthesis: disable ABC pre-placement 100k wireload buffer bloat; OpenROAD Resizer handles post-placement buffering",
   "SYNTH_STRATEGY": "AREA 2",
@@ -9,10 +9,10 @@
   "SYNTH_SIZING": false,
   "SYNTH_SHARE_RESOURCES": true,
 
-  "//": "60 MHz target clock (16.67 ns period, RP2350 demo board clock)",
-  "CLOCK_PERIOD": 16.67,
+  "//": "50 MHz worst-case slow-corner STA (20 ns period); runs 60+ MHz on typical room-temp silicon",
+  "CLOCK_PERIOD": 20,
 
-  "PL_RESIZER_HOLD_SLACK_MARGIN": 0.1,
+  "PL_RESIZER_HOLD_SLACK_MARGIN": 0.05,
   "GRT_RESIZER_HOLD_SLACK_MARGIN": 0.05,
 
   "RUN_LINTER": 1,

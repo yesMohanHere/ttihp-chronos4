@@ -22,8 +22,8 @@ module crc_stuffer (
 
     // Configuration
     input  wire [31:0] crc_poly,
-    input  wire [31:0] crc_init,
-    input  wire [31:0] crc_xor,
+    input  wire        crc_init_ones,
+    input  wire        crc_xor_ones,
     input  wire [11:0] crc_cfg,    // [0]=lsb_first, [5:1]=width_m1, [9:6]=stuff_lim, [10]=stuff_mode
 
     // Direct register write (via CSR)
@@ -56,7 +56,9 @@ module crc_stuffer (
     wire [31:0] width_mask = (cfg_width_m1 == 5'd31) ? 32'hFFFF_FFFF :
                              ((32'h0000_0001 << (cfg_width_m1 + 5'd1)) - 32'h0000_0001);
 
-    assign crc_final = (crc_reg ^ crc_xor) & width_mask;
+    wire [31:0] crc_init_val = crc_init_ones ? width_mask : 32'h0;
+    wire [31:0] crc_xor_val  = crc_xor_ones  ? width_mask : 32'h0;
+    assign crc_final = (crc_reg ^ crc_xor_val) & width_mask;
 
     // Next-CRC combinational logic
     wire fb_lsb = crc_reg[0] ^ crc_bit_in;
@@ -86,7 +88,7 @@ module crc_stuffer (
             if (crc_wr_en) begin
                 crc_reg <= crc_wr_data;
             end else if (crc_rst) begin
-                crc_reg <= crc_init & width_mask;
+                crc_reg <= crc_init_val;
             end else if (crc_step) begin
                 crc_reg <= crc_next;
             end

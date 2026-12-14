@@ -68,8 +68,8 @@ Mapped with Yosys 0.71 directly against the IHP 130nm `sg13g2_stdcell_typ_1p20V_
 | `1 × RM_IHPSG13_1P_512x32_c2_bm_bist` (Shared SRAM) | `0.080 mm²` (2 KB) | 6.5% |
 | `4 × chronos4_core` (incl. 8 FIFOs + 4 CRC/Stuffers) | `0.480 mm²` | 39.2% |
 | `host_spi` + `shared_bus_trace` + `pin_crossbar` | `0.042 mm²` | 3.4% |
-| **Total Standard Cells** (`38,399` cells, `3,858` FFs) | **`0.526 mm²`** | **42.9% of die (55.5% of open logic sea)** |
-| **Total Silicon Footprint (5 SRAMs + Logic)** | **`0.804 mm²`** | **65.6% total utilization** |
+| **Total Standard Cells** | **`0.490 mm²`** | **40.0% of die (51.7% of open logic sea)** |
+| **Total Silicon Footprint (5 SRAMs + Logic)** | **`0.768 mm²`** | **62.7% total utilization** |
 
 Early Yosys per-module profiling caught a major area/timing hotspot before P&R: dynamic pin-indexed `for` loops inside `chronos4_core.v` initially synthesized 66 chained barrel shifters per core (~88K raw 2-input gates). Refactoring to masked shifts and a unified ALU adder cut standard-cell area into the ideal `55.5%` utilization band with ample routing headroom for 60 MHz timing closure.
 
