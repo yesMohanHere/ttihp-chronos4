@@ -1,9 +1,11 @@
 {
   "//": "CHRONOS-2 Tiny Tapeout 8x4 IHP SG13CMOS5L LibreLane Configuration",
 
-  "PL_TARGET_DENSITY_PCT": 42,
+  "PL_TARGET_DENSITY_PCT": 52,
   "GPL_CELL_PADDING": 1,
   "DPL_CELL_PADDING": 0,
+  "FP_MACRO_HORIZONTAL_HALO": 4.0,
+  "FP_MACRO_VERTICAL_HALO": 4.0,
 
   "//": "Area-efficient synthesis: disable ABC pre-placement 100k wireload buffer bloat; OpenROAD Resizer handles post-placement buffering",
   "SYNTH_STRATEGY": "AREA 2",
@@ -30,8 +32,8 @@
   "MACROS": {
     "RM_IHPSG13_1P_256x32_c2_bm_bist": {
       "instances": {
-        "imem0": { "location": [3.36,   3.78], "orientation": "FS" },
-        "imem1": { "location": [677.76, 3.78], "orientation": "FS" }
+        "imem0": { "location": [3.36,    3.78], "orientation": "FS" },
+        "imem1": { "location": [1217.28, 3.78], "orientation": "FS" }
       },
       "gds": ["pdk_dir::libs.ref/sg13cmos5l_sram/gds/RM_IHPSG13_1P_256x32_c2_bm_bist.gds"],
       "lef": ["pdk_dir::libs.ref/sg13cmos5l_sram/lef/RM_IHPSG13_1P_256x32_c2_bm_bist.lef"],
@@ -43,7 +45,7 @@
     },
     "RM_IHPSG13_1P_512x32_c2_bm_bist": {
       "instances": {
-        "shram": { "location": [677.76, 514.08], "orientation": "N" }
+        "shram": { "location": [677.76, 3.78], "orientation": "FS" }
       },
       "gds": ["pdk_dir::libs.ref/sg13cmos5l_sram/gds/RM_IHPSG13_1P_512x32_c2_bm_bist.gds"],
       "lef": ["pdk_dir::libs.ref/sg13cmos5l_sram/lef/RM_IHPSG13_1P_512x32_c2_bm_bist.lef"],
@@ -70,17 +72,17 @@
   "RUN_MAGIC_DRC": 0,
   "ERROR_ON_ILLEGAL_OVERLAPS": 0,
 
-  "//": "Keep signal routing off the body of all 3 IHP SRAM macros (leaving ~2.6 um clear along each macro's pin face) to prevent Metal4 shorts against internal SRAM power columns",
+  "//": "Keep signal routing off the body of all 3 bottom-row IHP SRAM macros (leaving ~2.6 um clear along each macro's top pin face)",
   "ROUTING_OBSTRUCTIONS": [
     "Metal2 3.36 3.78 420.00 119.9",
     "Metal3 3.36 3.78 420.00 119.9",
     "Metal4 3.36 3.78 420.00 119.9",
-    "Metal2 677.76 3.78 1094.40 119.9",
-    "Metal3 677.76 3.78 1094.40 119.9",
-    "Metal4 677.76 3.78 1094.40 119.9",
-    "Metal2 677.76 516.7 1094.40 705.42",
-    "Metal3 677.76 516.7 1094.40 705.42",
-    "Metal4 677.76 516.7 1094.40 705.42"
+    "Metal2 677.76 3.78 1094.40 192.5",
+    "Metal3 677.76 3.78 1094.40 192.5",
+    "Metal4 677.76 3.78 1094.40 192.5",
+    "Metal2 1217.28 3.78 1633.92 119.9",
+    "Metal3 1217.28 3.78 1633.92 119.9",
+    "Metal4 1217.28 3.78 1633.92 119.9"
   ],
 
   "//": "!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!",
