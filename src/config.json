@@ -1,11 +1,9 @@
 {
-  "//": "CHRONOS-3 Tiny Tapeout 8x4 IHP SG13CMOS5L LibreLane Configuration",
+  "//": "CHRONOS-2 Tiny Tapeout 8x4 IHP SG13CMOS5L LibreLane Configuration",
 
-  "PL_TARGET_DENSITY_PCT": 60,
+  "PL_TARGET_DENSITY_PCT": 55,
   "GPL_CELL_PADDING": 1,
   "DPL_CELL_PADDING": 0,
-  "PL_MAX_DISPLACEMENT_X": 800,
-  "PL_MAX_DISPLACEMENT_Y": 200,
 
   "//": "Area-efficient synthesis: disable ABC pre-placement 100k wireload buffer bloat; OpenROAD Resizer handles post-placement buffering",
   "SYNTH_STRATEGY": "AREA 2",
@@ -23,7 +21,7 @@
   "LINTER_INCLUDE_PDK_MODELS": 1,
   "CLOCK_PORT": "clk",
 
-  "//": "======== 4 x IHP SRAM Macros (3x 256x32 IMEM + 1x 512x32 Shared SRAM = 5 KB) ========",
+  "//": "======== 3 x IHP SRAM Macros (2x 256x32 IMEM + 1x 512x32 Shared SRAM = 4 KB) ========",
   "meta": {
     "flow": "Classic",
     "substituting_steps": { "+OpenROAD.GeneratePDN": "Project.ExtendPowerStripes" }
@@ -32,9 +30,8 @@
   "MACROS": {
     "RM_IHPSG13_1P_256x32_c2_bm_bist": {
       "instances": {
-        "imem0": { "location": [3.36,    3.78], "orientation": "FS" },
-        "imem1": { "location": [542.88,  3.78], "orientation": "FS" },
-        "imem2": { "location": [1082.40, 3.78], "orientation": "FS" }
+        "imem0": { "location": [3.36,   3.78], "orientation": "FS" },
+        "imem1": { "location": [677.76, 3.78], "orientation": "FS" }
       },
       "gds": ["pdk_dir::libs.ref/sg13cmos5l_sram/gds/RM_IHPSG13_1P_256x32_c2_bm_bist.gds"],
       "lef": ["pdk_dir::libs.ref/sg13cmos5l_sram/lef/RM_IHPSG13_1P_256x32_c2_bm_bist.lef"],
@@ -46,7 +43,7 @@
     },
     "RM_IHPSG13_1P_512x32_c2_bm_bist": {
       "instances": {
-        "shram": { "location": [542.88, 514.08], "orientation": "N" }
+        "shram": { "location": [677.76, 514.08], "orientation": "N" }
       },
       "gds": ["pdk_dir::libs.ref/sg13cmos5l_sram/gds/RM_IHPSG13_1P_512x32_c2_bm_bist.gds"],
       "lef": ["pdk_dir::libs.ref/sg13cmos5l_sram/lef/RM_IHPSG13_1P_512x32_c2_bm_bist.lef"],
@@ -63,14 +60,12 @@
     "imem0 VPWR VGND VDDARRAY! VSS!",
     "imem1 VPWR VGND VDD! VSS!",
     "imem1 VPWR VGND VDDARRAY! VSS!",
-    "imem2 VPWR VGND VDD! VSS!",
-    "imem2 VPWR VGND VDDARRAY! VSS!",
     "shram VPWR VGND VDD! VSS!",
     "shram VPWR VGND VDDARRAY! VSS!"
   ],
 
   "PDN_CFG": "dir::pdn_cfg.tcl",
-  "EXTEND_STRIPES_SRAM_ARRAY_EVERY_OTHER": true,
+  "EXTEND_STRIPES_SRAM_ARRAY_EVERY_OTHER": false,
   "ERROR_ON_PDN_VIOLATIONS": 0,
   "RUN_MAGIC_DRC": 0,
   "ERROR_ON_ILLEGAL_OVERLAPS": 0,

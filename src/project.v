@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
-// CHRONOS-3 Top-Level Module (Tiny Tapeout 8x4 IHP SG13CMOS5L)
+// CHRONOS-2 Top-Level Module (Tiny Tapeout 8x4 IHP SG13CMOS5L)
 //
 // Instantiates:
-//   - 3 x Cycle-Exact 32-bit VLIW Protocol Cores (chronos4_core)
-//   - 3 x RM_IHPSG13_1P_256x32_c2_bm_bist dedicated Instruction SRAMs (imem0..2, 3 KB)
+//   - 2 x Cycle-Exact 32-bit VLIW Protocol Cores (chronos4_core, 4x32 TX & RX FIFOs)
+//   - 2 x RM_IHPSG13_1P_256x32_c2_bm_bist dedicated Instruction SRAMs (imem0..1, 2 KB)
 //   - 1 x RM_IHPSG13_1P_512x32_c2_bm_bist Shared Packet/Trace SRAM (shram, 2 KB)
 //   - 1 x Mode-0 Host SPI Control & Program Loader (host_spi)
 //   - 1 x Programmable Pin Crossbar & Synchronizers (pin_crossbar)
@@ -35,17 +35,17 @@ module tt_um_chronos4 (
     wire [7:0]  global_ev;
     wire [31:0] global_status;
 
-    assign halted_vec[3] = 1'b0;
+    assign halted_vec[3:2] = 2'b00;
 
     // Virtual Pin Crossbar wires
     wire [15:0] vin, vin_rise, vin_fall;
     wire [14:0] vout;
     wire [7:0]  voe;
 
-    wire [14:0] c0_out, c1_out, c2_out;
-    wire [14:0] c0_out_mask, c1_out_mask, c2_out_mask;
-    wire [7:0]  c0_oe, c1_oe, c2_oe;
-    wire [7:0]  c0_oe_mask, c1_oe_mask, c2_oe_mask;
+    wire [14:0] c0_out, c1_out;
+    wire [14:0] c0_out_mask, c1_out_mask;
+    wire [7:0]  c0_oe, c1_oe;
+    wire [7:0]  c0_oe_mask, c1_oe_mask;
 
     // Host SPI <-> System wires
     wire        spi_miso;
@@ -70,34 +70,34 @@ module tt_um_chronos4 (
     wire [7:0]  h_run_val;
 
     // Core <-> IMEM SRAM wires
-    wire        c0_imem_ren, c1_imem_ren, c2_imem_ren;
-    wire [7:0]  c0_imem_addr, c1_imem_addr, c2_imem_addr;
-    wire [31:0] imem0_dout, imem1_dout, imem2_dout;
+    wire        c0_imem_ren, c1_imem_ren;
+    wire [7:0]  c0_imem_addr, c1_imem_addr;
+    wire [31:0] imem0_dout, imem1_dout;
 
     // Core <-> Shared Bus wires
     wire [3:0]   c_bus_req, c_bus_we, c_bus_gnt, c_bus_rvalid;
-    wire [9:0]   c0_baddr, c1_baddr, c2_baddr;
-    wire [31:0]  c0_bwdata, c1_bwdata, c2_bwdata;
-    wire [3:0]   c0_bwmask, c1_bwmask, c2_bwmask;
+    wire [9:0]   c0_baddr, c1_baddr;
+    wire [31:0]  c0_bwdata, c1_bwdata;
+    wire [3:0]   c0_bwmask, c1_bwmask;
     wire [31:0]  c_bus_rdata;
 
-    assign c_bus_req[3] = 1'b0;
-    assign c_bus_we[3]  = 1'b0;
+    assign c_bus_req[3:2] = 2'b00;
+    assign c_bus_we[3:2]  = 2'b00;
 
     // Core CSR readbacks
-    wire [31:0] c0_csr_rd, c1_csr_rd, c2_csr_rd;
+    wire [31:0] c0_csr_rd, c1_csr_rd;
 
     // Core FIFO Mailbox wires
     wire [3:0]  core_tx_push, core_rx_pop;
     wire [31:0] core_tx_wdata;
-    wire [31:0] c0_rx_rd, c1_rx_rd, c2_rx_rd;
-    wire [7:0]  c0_fstat, c1_fstat, c2_fstat;
+    wire [31:0] c0_rx_rd, c1_rx_rd;
+    wire [7:0]  c0_fstat, c1_fstat;
 
     // Core Event & Trace Trigger wires
-    wire [7:0] c0_ev_set, c1_ev_set, c2_ev_set;
-    wire [7:0] c0_ev_clr, c1_ev_clr, c2_ev_clr;
-    wire       c0_ttrig, c1_ttrig, c2_ttrig;
-    wire [7:0] c0_ttag, c1_ttag, c2_ttag;
+    wire [7:0] c0_ev_set, c1_ev_set;
+    wire [7:0] c0_ev_clr, c1_ev_clr;
+    wire       c0_ttrig, c1_ttrig;
+    wire [7:0] c0_ttag, c1_ttag;
 
     // Shared 512x32 SRAM wires
     wire        shram_men, shram_wen, shram_ren;
@@ -115,12 +115,10 @@ module tt_um_chronos4 (
     // Host SPI Controller
     // ========================================================================
     assign h_imem_rdata = (h_imem_core == 2'd0) ? imem0_dout :
-                          (h_imem_core == 2'd1) ? imem1_dout :
-                          (h_imem_core == 2'd2) ? imem2_dout : 32'h0;
+                          (h_imem_core == 2'd1) ? imem1_dout : 32'h0;
 
     assign h_csr_rdata  = (h_csr_core  == 2'd0) ? c0_csr_rd :
-                          (h_csr_core  == 2'd1) ? c1_csr_rd :
-                          (h_csr_core  == 2'd2) ? c2_csr_rd : 32'h0;
+                          (h_csr_core  == 2'd1) ? c1_csr_rd : 32'h0;
 
     host_spi u_host_spi (
         .clk           (clk),
@@ -170,10 +168,10 @@ module tt_um_chronos4 (
         .c1_out_mask (c1_out_mask),
         .c1_oe       (c1_oe),
         .c1_oe_mask  (c1_oe_mask),
-        .c2_out      (c2_out),
-        .c2_out_mask (c2_out_mask),
-        .c2_oe       (c2_oe),
-        .c2_oe_mask  (c2_oe_mask),
+        .c2_out      (15'd0),
+        .c2_out_mask (15'd0),
+        .c2_oe       (8'd0),
+        .c2_oe_mask  (8'd0),
         .c3_out      (15'd0),
         .c3_out_mask (15'd0),
         .c3_oe       (8'd0),
@@ -188,9 +186,8 @@ module tt_um_chronos4 (
     // ========================================================================
     // Shared Bus Arbiter, Cross-Core Mailboxes & Hardware Trace Engine
     // ========================================================================
-    wire       any_trace_trig = c0_ttrig || c1_ttrig || c2_ttrig;
-    wire [7:0] sel_trace_tag  = c0_ttrig ? c0_ttag :
-                                c1_ttrig ? c1_ttag : c2_ttag;
+    wire       any_trace_trig = c0_ttrig || c1_ttrig;
+    wire [7:0] sel_trace_tag  = c0_ttrig ? c0_ttag : c1_ttag;
 
     shared_bus_trace u_shared_bus (
         .clk                (clk),
@@ -207,9 +204,9 @@ module tt_um_chronos4 (
         .host_run_val       (h_run_val),
         .c_req              (c_bus_req),
         .c_we               (c_bus_we),
-        .c_addr_flat        ({10'd0, c2_baddr, c1_baddr, c0_baddr}),
-        .c_wdata_flat       ({32'd0, c2_bwdata, c1_bwdata, c0_bwdata}),
-        .c_wmask_flat       ({4'd0,  c2_bwmask, c1_bwmask, c0_bwmask}),
+        .c_addr_flat        ({20'd0, c1_baddr, c0_baddr}),
+        .c_wdata_flat       ({64'd0, c1_bwdata, c0_bwdata}),
+        .c_wmask_flat       ({8'd0,  c1_bwmask, c0_bwmask}),
         .c_gnt              (c_bus_gnt),
         .c_rvalid           (c_bus_rvalid),
         .c_rdata            (c_bus_rdata),
@@ -218,15 +215,15 @@ module tt_um_chronos4 (
         .core_rx_pop        (core_rx_pop),
         .core0_rx_rdata     (c0_rx_rd),
         .core1_rx_rdata     (c1_rx_rd),
-        .core2_rx_rdata     (c2_rx_rd),
+        .core2_rx_rdata     (32'd0),
         .core3_rx_rdata     (32'd0),
-        .fifo_status_all    ({8'h44, c2_fstat, c1_fstat, c0_fstat}),
+        .fifo_status_all    ({16'h4444, c1_fstat, c0_fstat}),
         .run_en             (run_en),
         .core_soft_rst      (core_soft_rst),
         .sync_en            (sync_en),
         .global_ev          (global_ev),
-        .ev_set_or          (c0_ev_set | c1_ev_set | c2_ev_set),
-        .ev_clr_or          (c0_ev_clr | c1_ev_clr | c2_ev_clr),
+        .ev_set_or          (c0_ev_set | c1_ev_set),
+        .ev_clr_or          (c0_ev_clr | c1_ev_clr),
         .halted_vec         (halted_vec),
         .trace_ui           (ui_in),
         .trace_uio_in       (uio_in),
@@ -245,7 +242,7 @@ module tt_um_chronos4 (
     );
 
     // ========================================================================
-    // 3 x Cycle-Exact VLIW Protocol Cores
+    // 2 x Cycle-Exact VLIW Protocol Cores (4x32 TX & RX FIFOs each)
     // ========================================================================
     chronos4_core #(.CORE_ID(2'd0)) u_core0 (
         .clk              (clk),
@@ -327,52 +324,11 @@ module tt_um_chronos4 (
         .bus_rdata        (c_bus_rdata)
     );
 
-    chronos4_core #(.CORE_ID(2'd2)) u_core2 (
-        .clk              (clk),
-        .rst_n            (rst_n),
-        .run_en           (run_en[2]),
-        .core_soft_rst    (core_soft_rst[2]),
-        .halted_self      (halted_vec[2]),
-        .imem_ren         (c2_imem_ren),
-        .imem_addr        (c2_imem_addr),
-        .imem_rdata       (imem2_dout),
-        .hcsr_wr          (h_csr_wr && (h_csr_core == 2'd2)),
-        .hcsr_addr        (h_csr_addr),
-        .hcsr_wdata       (h_csr_wdata),
-        .hcsr_rdata       (c2_csr_rd),
-        .ext_tx_push      (core_tx_push[2]),
-        .ext_tx_wdata     (core_tx_wdata),
-        .ext_rx_pop       (core_rx_pop[2]),
-        .ext_rx_rdata     (c2_rx_rd),
-        .fifo_status      (c2_fstat),
-        .vin              (vin),
-        .vin_rise         (vin_rise),
-        .vin_fall         (vin_fall),
-        .core_out         (c2_out),
-        .core_out_mask    (c2_out_mask),
-        .core_oe          (c2_oe),
-        .core_oe_mask     (c2_oe_mask),
-        .global_ev_in     (global_ev),
-        .ev_set_pulse     (c2_ev_set),
-        .ev_clr_pulse     (c2_ev_clr),
-        .trace_trig_pulse (c2_ttrig),
-        .trace_trig_tag   (c2_ttag),
-        .bus_req          (c_bus_req[2]),
-        .bus_we           (c_bus_we[2]),
-        .bus_addr         (c2_baddr),
-        .bus_wdata        (c2_bwdata),
-        .bus_wmask        (c2_bwmask),
-        .bus_gnt          (c_bus_gnt[2]),
-        .bus_rvalid       (c_bus_rvalid[2]),
-        .bus_rdata        (c_bus_rdata)
-    );
-
     // ========================================================================
-    // 4 x Hard IHP SG13CMOS5L SRAM Macros (5 KB total, PDN-aligned)
+    // 3 x Hard IHP SG13CMOS5L SRAM Macros (4 KB total, 2 clean PDN columns)
     // ========================================================================
     wire h_sel0 = !run_en[0] && (h_imem_core == 2'd0);
     wire h_sel1 = !run_en[1] && (h_imem_core == 2'd1);
-    wire h_sel2 = !run_en[2] && (h_imem_core == 2'd2);
 
     RM_IHPSG13_1P_256x32_c2_bm_bist imem0 (
         .A_CLK       (clk),
@@ -414,26 +370,6 @@ module tt_um_chronos4 (
         .A_BIST_BM   (32'd0)
     );
 
-    RM_IHPSG13_1P_256x32_c2_bm_bist imem2 (
-        .A_CLK       (clk),
-        .A_MEN       (run_en[2] ? c2_imem_ren : (h_sel2 && (h_imem_wr || h_imem_rd))),
-        .A_WEN       (run_en[2] ? 1'b0        : (h_sel2 && h_imem_wr)),
-        .A_REN       (run_en[2] ? c2_imem_ren : (h_sel2 && h_imem_rd)),
-        .A_ADDR      (run_en[2] ? c2_imem_addr : h_imem_addr),
-        .A_DIN       (h_imem_wdata),
-        .A_DLY       (1'b1),
-        .A_DOUT      (imem2_dout),
-        .A_BM        (32'hFFFF_FFFF),
-        .A_BIST_CLK  (1'b0),
-        .A_BIST_EN   (1'b0),
-        .A_BIST_MEN  (1'b0),
-        .A_BIST_WEN  (1'b0),
-        .A_BIST_REN  (1'b0),
-        .A_BIST_ADDR (8'd0),
-        .A_BIST_DIN  (32'd0),
-        .A_BIST_BM   (32'd0)
-    );
-
     RM_IHPSG13_1P_512x32_c2_bm_bist shram (
         .A_CLK       (clk),
         .A_MEN       (shram_men),
@@ -454,7 +390,7 @@ module tt_um_chronos4 (
         .A_BIST_BM   (32'd0)
     );
 
-    wire _unused = &{ena, run_en[3], core_soft_rst[3], c_bus_gnt[3], c_bus_rvalid[3],
-                     core_tx_push[3], core_rx_pop[3], 1'b0};
+    wire _unused = &{ena, run_en[3:2], core_soft_rst[3:2], c_bus_gnt[3:2], c_bus_rvalid[3:2],
+                     core_tx_push[3:2], core_rx_pop[3:2], 1'b0};
 
 endmodule

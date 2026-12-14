@@ -150,18 +150,18 @@ module chronos4_core #(
     // ========================================================================
     wire [31:0] tx_fifo_dout;
     wire        tx_fifo_empty, tx_fifo_full;
-    wire [1:0]  tx_fifo_level;
+    wire [2:0]  tx_fifo_level;
 
     wire [31:0] rx_fifo_dout;
     wire        rx_fifo_empty, rx_fifo_full;
-    wire [1:0]  rx_fifo_level;
+    wire [2:0]  rx_fifo_level;
 
     wire core_fifo_flush;
     wire core_tx_pop;
     wire core_rx_push;
     wire [31:0] core_rx_din;
 
-    fifo_sync #(.WIDTH(32), .DEPTH_LOG2(1)) u_tx_fifo (
+    fifo_sync #(.WIDTH(32), .DEPTH_LOG2(2)) u_tx_fifo (
         .clk   (clk),
         .rst_n (!active_rst),
         .flush (core_fifo_flush),
@@ -174,7 +174,7 @@ module chronos4_core #(
         .level (tx_fifo_level)
     );
 
-    fifo_sync #(.WIDTH(32), .DEPTH_LOG2(1)) u_rx_fifo (
+    fifo_sync #(.WIDTH(32), .DEPTH_LOG2(2)) u_rx_fifo (
         .clk   (clk),
         .rst_n (!active_rst),
         .flush (core_fifo_flush),
@@ -189,9 +189,10 @@ module chronos4_core #(
 
     assign ext_rx_rdata = rx_fifo_dout;
     assign fifo_status  = {
-        tx_fifo_full, tx_fifo_empty, tx_fifo_level,
-        rx_fifo_full, rx_fifo_empty, rx_fifo_level
+        tx_fifo_full, tx_fifo_empty, tx_fifo_level[1:0],
+        rx_fifo_full, rx_fifo_empty, rx_fifo_level[1:0]
     };
+    wire _unused_fifo_hi = &{tx_fifo_level[2], rx_fifo_level[2], 1'b0};
 
     // ========================================================================
     // Programmable CRC / Bit-Stuffer Engine

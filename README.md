@@ -1,27 +1,28 @@
-# CHRONOS: Tri-Core Cycle-Exact VLIW Protocol Emulator ASIC
+# CHRONOS: Dual-Core Cycle-Exact VLIW Protocol Emulator ASIC
 
 [![Tiny Tapeout](https://img.shields.io/badge/Tiny%20Tapeout-IHP%20130nm%20CMOS5L%20(8x4)-blue)](https://tinytapeout.com/)
 [![Protocols](https://img.shields.io/badge/Protocols-UART%20%7C%20SPI%20%7C%20I2C%20%7C%20USB--LS%20%7C%2010BASE--T%20%7C%20CAN%20%7C%20JTAG-brightgreen)](#verified-protocols--firmware)
 [![Verification](https://img.shields.io/badge/Verified-10%2F10%20Cocotb%20%7C%204%2F4%20Formal%20SBY%20%7C%200%20Lint-success)](docs/VERIFICATION.md)
 
-**CHRONOS** (`tt_um_chronos4`) is an open-source, fully reprogrammable **tri-core 32-bit VLIW protocol emulator ASIC** designed for the [Jane Street Protocol Emulator ASIC Competition](https://blog.janestreet.com/protocol-emulator-asic-competition/) on **IHP 130nm SG13CMOS5L** (`8x4` Tiny Tapeout tiles, `1.225 mm²`, `50 MHz` slow-corner sign-off / `60+ MHz` typical).
+**CHRONOS** (`tt_um_chronos4`) is an open-source, fully reprogrammable **dual-core 32-bit VLIW protocol emulator ASIC** designed for the [Jane Street Protocol Emulator ASIC Competition](https://blog.janestreet.com/protocol-emulator-asic-competition/) on **IHP 130nm SG13CMOS5L** (`8x4` Tiny Tapeout tiles, `1.225 mm²`, `50 MHz` slow-corner sign-off / `60+ MHz` typical).
 
-Zero protocols are hardcoded in silicon. Instead, CHRONOS packs **3 independent cycle-exact VLIW cores**, **5 KB of hard IHP SRAM (4 macros)**, **per-core programmable CRC/LFSR + bit-stuffing engines**, **fractional NCO DPLLs**, a **programmable pin crossbar**, **cross-core FIFO mailboxes**, and a **512-sample hardware-triggered logic analyzer** onto a single `8x4` die.
+Zero protocols are hardcoded in silicon. Instead, CHRONOS packs **2 independent cycle-exact VLIW cores**, **4 KB of hard IHP SRAM (3 macros)**, **per-core programmable CRC/LFSR + bit-stuffing engines**, **fractional NCO DPLLs**, a **programmable pin crossbar**, **cross-core FIFO mailboxes**, and a **512-sample hardware-triggered logic analyzer** onto a single `8x4` die.
 
 ---
 
 ## Highlights
 
-- **3 Independent 32-Bit VLIW Cores (`IF`→`EX`):** Every instruction executes a main op + 4-bit parallel **Side-Set** (pins, open-drain `OE`, or differential `D+/D-`/`SE0`) + parallel **AUX** (live CRC/bit-stuffer step or event pulse) + 5-bit **DELAY** (`0..31` cycles) in a single cycle.
-- **Zero-Overhead Hardware Loops & Hardware Call Stack:** `LOOP` wraps `IF` with **0 cycle penalty** (1-inst, 2-inst, N-inst, and infinite loops), achieving **gapless 10.000 Mbps 10BASE-T Ethernet** (exact 6.000 cycles/bit at 60 MHz).
-- **5 KB Hard IHP SRAM (4 PDN-Aligned Macros):**
-  - `3 × RM_IHPSG13_1P_256x32_c2_bm_bist` — dedicated 256×32-bit instruction SRAM per core (zero fetch contention).
-  - `1 × RM_IHPSG13_1P_512x32_c2_bm_bist` — 2 KB byte-masked shared SRAM centered at top-mid for full 1,518-byte Ethernet frames, USB descriptors, inter-core queues, and 512-sample logic-analyzer waveforms.
+- **2 Independent 32-Bit VLIW Cores (`IF`→`EX`):** Every instruction executes a main op + 4-bit parallel **Side-Set** (pins, open-drain `OE`, or differential `D+/D-`/`SE0`) + parallel **AUX** (live CRC/bit-stuffer step or event pulse) + 5-bit **DELAY** (`0..31` cycles) in a single cycle.
+- **Zero-Overhead Hardware Loops & Call Stack:** `LOOP` wraps `IF` with **0 cycle penalty** (1-inst, 2-inst, N-inst, and infinite loops), achieving **gapless 10.000 Mbps 10BASE-T Ethernet** (exact 6.000 cycles/bit at 60 MHz).
+- **4 KB Hard IHP SRAM (3 PDN-Aligned Macros):**
+  - `2 × RM_IHPSG13_1P_256x32_c2_bm_bist` — dedicated 256×32-bit instruction SRAM per core (zero fetch contention).
+  - `1 × RM_IHPSG13_1P_512x32_c2_bm_bist` — 2 KB byte-masked shared SRAM for full 1,518-byte Ethernet frames, USB descriptors, inter-core queues, and 512-sample logic-analyzer waveforms.
 - **General-Purpose PHY Primitives (Per Core):**
   - Programmable 1–32 bit **CRC/LFSR** (IEEE 802.3 CRC-32, USB CRC-5/16, CAN CRC-15, CRC-16-CCITT, PRBS).
   - Configurable **Bit-Stuffing Monitor** (`ones-only` for USB/HDLC, `identical-bits` for CAN).
   - **Edge-Synced Wait with Timeout (`WAIT_ANY_TMO`)** & **Fractional 16-bit NCO with `AUTO_SNAP`**.
-- **Routable `8x4` 3-Metal CMOS5L Footprint:** `0.228 mm²` (4 hard SRAMs) + `0.342 mm²` standard cells (`~36.3%` of open logic sea, `46.5%` total die) engineered specifically for zero-congestion routing on CMOS5L's 3 signal metal layers (`Metal2`–`Metal4`).
+  - **4×32-bit TX & RX FIFOs** per core with single-cycle auto-pull / auto-push streaming.
+- **3-Metal CMOS5L Routability-First Footprint:** `0.179 mm²` (3 hard SRAMs) + `0.268 mm²` standard cells (`25.6%` of open logic sea, `36.5%` total die) engineered specifically for zero-overflow routing across SG13CMOS5L's 3 signal metal layers (`Metal2`–`Metal4`).
 
 ---
 
@@ -38,7 +39,7 @@ All firmware lives in [`firmware/`](firmware/) and assembles with [`tools/chrono
 | **10BASE-T Ethernet (10.000 Mbps)** | [`eth10b_tx.asm`](firmware/eth10b_tx.asm), [`eth10b_rx.asm`](firmware/eth10b_rx.asm) | 29 / 20 inst | 6.000 cycles/bit Manchester, `AUTO-PULL`/`AUTO-PUSH`, `WAIT_ANY_TMO`, IEEE 802.3 CRC-32 |
 | **CAN Bus TX** | [`can_tx.asm`](firmware/can_tx.asm) | 25 inst | 5-identical-bit stuffing (`stuff_mode=1`), MSB-first CAN CRC-15 |
 | **JTAG TAP Master** | [`jtag_master.asm`](firmware/jtag_master.asm) | 16 inst | Parallel `side(TCK)`, simultaneous TMS/TDI/TDO shifting |
-| **Multi-Core Bridge + Logic Analyzer** | [`bridge_and_trace.asm`](firmware/bridge_and_trace.asm) | 17 inst | Cross-core FIFO mailboxes, 2 KB Shared SRAM logging, `TRIG_TRACE` 512-sample capture |
+| **Dual-Core Bridge + Logic Analyzer** | [`bridge_and_trace.asm`](firmware/bridge_and_trace.asm) | 16 inst | Cross-core TX FIFO mailbox, 2 KB Shared SRAM logging, `TRIG_TRACE` 512-sample capture |
 
 ---
 
@@ -64,7 +65,7 @@ cd formal
 sby -f fifo_sync.sby && sby -f pin_crossbar.sby && sby -f shared_bus_trace.sby && sby -f crc_stuffer.sby
 
 # 4. Strict static lint
-verilator --lint-only -Wall -Isrc src/*.v --top-module tt_um_chronos4
+verilator --lint-only -Wall -Isrc src/sram_bb.v src/fifo_sync.v src/crc_stuffer.v src/pin_crossbar.v src/chronos4_core.v src/shared_bus_trace.v src/host_spi.v src/project.v --top-module tt_um_chronos4
 ```
 
 ## License

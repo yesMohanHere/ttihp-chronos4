@@ -90,8 +90,8 @@ async def test_01_host_spi_and_sram(dut):
     # Verify reset puts all uio_oe = 0 (no bus contention!)
     assert int(dut.uio_oe.value) == 0, f"uio_oe must be 0 after reset, got {dut.uio_oe.value}"
 
-    # Write & read back unique patterns in all 3 dedicated IMEM SRAMs
-    for core in range(3):
+    # Write & read back unique patterns in both dedicated IMEM SRAMs (Core 0 & Core 1)
+    for core in range(2):
         pat = [((core + 1) << 28) | (0x00A50000) | (i * 0x111) for i in range(8)]
         await host.write_imem(core, 0x10 + core, pat)
         got = await host.read_imem(core, 0x10 + core, 8)
@@ -106,8 +106,8 @@ async def test_01_host_spi_and_sram(dut):
     assert await host.read_bus(0x1FC, 4) == pat_hi
 
     # Verify Core CSR write/readback
-    await host.write_csr(2, CSR_MAP["CRC_POLY"], 0xEDB88320)
-    assert await host.read_csr(2, CSR_MAP["CRC_POLY"]) == 0xEDB88320
+    await host.write_csr(1, CSR_MAP["CRC_POLY"], 0xEDB88320)
+    assert await host.read_csr(1, CSR_MAP["CRC_POLY"]) == 0xEDB88320
 
     # Verify cycle counter is incrementing
     c0 = (await host.read_bus(GADDR_CYCLE_CNT, 1))[0]
@@ -441,41 +441,6 @@ async def test_06_usb_low_speed_1p5mbps(dut):
     dut.uio_in.value = 0x02
     await ClockCycles(dut.clk, 5)
 
-    # Core 2 acts as an autonomous 60 MHz DMA engine: feeds Core 0 TX FIFO from Shared SRAM[0x000..0x003]
-    # and drains Core 1 RX FIFO into Shared SRAM[0x080..] with ZERO Host SPI bottleneck!
-    dma_fw = assemble("""
-        movi r2, 0                // TX src ptr = 0x000
-        movi r3, 0x80             // RX dst ptr = 0x080
-    dma_loop:
-        // Feed Core 0 TX FIFO while r2 < 4 and TX0 not full (bit 7 == 0)
-        cmpi r2, 4
-        jz check_rx
-        mov32 r1, GADDR_FIFO_STAT
-        ldw r0, r1, 0
-        bit_test r0, 7
-        jnz check_rx
-        ldw_post r0, r2
-        mov32 r1, GADDR_TX_FIFO0
-        stw r0, r1, 0
-    check_rx:
-        // Drain Core 1 RX FIFO whenever RX1 not empty (bit 10 == 0)
-        mov32 r1, GADDR_FIFO_STAT
-        ldw r0, r1, 0
-        bit_test r0, 10
-        jnz dma_loop
-        mov32 r1, GADDR_RX_FIFO1
-        ldw r0, r1, 0
-        stw_post r0, r3
-        jmp dma_loop
-    """)
-    await host.write_imem(2, 0, dma_fw)
-
-    # Pre-load USB packet descriptor into Shared SRAM [0x000..0x003]: [count=3, PID=0xC3, 0xFF, 0x5A]
-    pid = 0xC3
-    payload = [0xFF, 0x5A]
-    exp_crc = usb_crc16_ref(payload)
-    await host.write_bus(0x000, [3, pid, payload[0], payload[1]])
-
     stop_wire = False
     async def usb_wire():
         while not stop_wire:
@@ -486,14 +451,32 @@ async def test_06_usb_low_speed_1p5mbps(dut):
             dut.uio_in.value = (dm << 1) | dp
 
     wire_task = cocotb.start_soon(usb_wire())
-    await host.set_run(0x07)  # Start Core 0 (TX), Core 1 (RX), Core 2 (SRAM DMA)!
+    await host.set_run(0x03)
+    await ClockCycles(dut.clk, 15)
 
-    # Packet length: ~55 bits * 40 cycles = 2200 cycles (+ margin)
-    await ClockCycles(dut.clk, 2700)
+    # Send USB DATA0 PID (0xC3) + 2 bytes including 0xFF (forces 6-ones bit-stuffing!)
+    # Fits straight into Core 0's 4-deep TX FIFO: [3, 0xC3, 0xFF, 0x5A]
+    pid = 0xC3
+    payload = [0xFF, 0x5A]
+    exp_crc = usb_crc16_ref(payload)
+    await host.push_tx_fifo(0, [3, pid, payload[0], payload[1]])
+
+    # Drain Core 1's 4-deep RX FIFO as bytes arrive (6 words total: PID, 2 data, 2 CRC, EOP)
+    received = []
+    for _ in range(30):
+        await ClockCycles(dut.clk, 120)
+        fstat = (await host.read_bus(GADDR_FIFO_STAT, 1))[0]
+        rx1_empty = (fstat >> 10) & 1
+        while not rx1_empty:
+            w = (await host.pop_rx_fifo(1, 1))[0]
+            received.append(w)
+            fstat = (await host.read_bus(GADDR_FIFO_STAT, 1))[0]
+            rx1_empty = (fstat >> 10) & 1
+        if len(received) >= 6:
+            break
+
     stop_wire = True
     await wire_task
-
-    received = await host.read_bus(0x080, 6)
 
     assert len(received) == 6, f"Expected 6 words (PID,2 data,2 CRC,EOP), got {[hex(x) for x in received]}"
     assert received[0] == pid, f"USB PID mismatch: 0x{received[0]:02X} != 0x{pid:02X}"
@@ -537,33 +520,6 @@ async def test_07_ethernet_10baset_10mbps(dut):
     await host.write_csr(1, CSR_MAP["PIN_CFG"],  pack_pin_cfg(in_base=0, isr_thresh=0))
     await host.write_csr(1, CSR_MAP["WAIT_TMO"], 10)  # > 1.5 bit times = EOP!
 
-    # Core 2 acts as an autonomous 10BASE-T SRAM DMA engine: streams TX frame from Shared SRAM[0x000..0x003]
-    # into Core 0 TX FIFO and captures RX frame + FCS + CRC-32 residue from Core 1 RX FIFO into Shared SRAM[0x080..]!
-    eth_dma_fw = assemble("""
-        movi r2, 0                // TX src ptr = 0x000
-        movi r3, 0x80             // RX dst ptr = 0x080
-    dma_loop:
-        cmpi r2, 4
-        jz check_rx
-        mov32 r1, GADDR_FIFO_STAT
-        ldw r0, r1, 0
-        bit_test r0, 7
-        jnz check_rx
-        ldw_post r0, r2
-        mov32 r1, GADDR_TX_FIFO0
-        stw r0, r1, 0
-    check_rx:
-        mov32 r1, GADDR_FIFO_STAT
-        ldw r0, r1, 0
-        bit_test r0, 10
-        jnz dma_loop
-        mov32 r1, GADDR_RX_FIFO1
-        ldw r0, r1, 0
-        stw_post r0, r3
-        jmp dma_loop
-    """)
-    await host.write_imem(2, 0, eth_dma_fw)
-
     stop_wire = False
     async def eth_wire():
         while not stop_wire:
@@ -573,20 +529,29 @@ async def test_07_ethernet_10baset_10mbps(dut):
 
     wire_task = cocotb.start_soon(eth_wire())
 
-    # Payload: 3 x 32-bit words (12 bytes) -> pre-loaded into Shared SRAM [0x000..0x003]
+    # Payload: 3 x 32-bit words (12 bytes) -> fits straight into Core 0's 4-deep TX FIFO!
     payload_words = [0xDEADBEEF, 0xCAFEBABE, 0x4A414E45]
     payload_bytes = b"".join(w.to_bytes(4, "little") for w in payload_words)
     exp_fcs = zlib.crc32(payload_bytes) & 0xFFFFFFFF
 
-    await host.write_bus(0x000, [len(payload_words)] + payload_words)
-    await host.set_run(0x07)  # Start Core 0 (10BASE-T TX), Core 1 (10BASE-T RX), Core 2 (SRAM DMA)!
+    await host.push_tx_fifo(0, [len(payload_words)] + payload_words)
+    await host.set_run(0x03)
 
-    # Frame time: (64 preamble+SFD + 96 payload + 32 FCS) * 6 cycles = 1152 cycles + EOP
-    await ClockCycles(dut.clk, 1500)
+    # Drain Core 1's 4-deep RX FIFO as words arrive (3 payload + 1 FCS + 1 CRC-32 residue = 5 words)
+    rx_words = []
+    for _ in range(25):
+        await ClockCycles(dut.clk, 80)
+        fstat = (await host.read_bus(GADDR_FIFO_STAT, 1))[0]
+        rx1_empty = (fstat >> 10) & 1
+        while not rx1_empty:
+            rx_words.append((await host.pop_rx_fifo(1, 1))[0])
+            fstat = (await host.read_bus(GADDR_FIFO_STAT, 1))[0]
+            rx1_empty = (fstat >> 10) & 1
+        if len(rx_words) >= 5:
+            break
+
     stop_wire = True
     await wire_task
-
-    rx_words = await host.read_bus(0x080, 5)
 
     assert len(rx_words) == 5, f"Expected 5 words (3 payload + FCS + residue), got {[hex(x) for x in rx_words]}"
     assert rx_words[0:3] == payload_words, f"10BASE-T payload mismatch: {[hex(x) for x in rx_words[0:3]]}"
@@ -687,15 +652,12 @@ async def test_09_multicore_bridge_and_logic_analyzer(dut):
     host = await reset_dut(dut)
 
     # Core 0: UART TX on VOUT[8] (uo_out[1]) -> bridged output!
-    # Core 1: UART RX on VIN[0]  (uio_in[0]) <- external input!
-    # Core 2: bridge_and_trace.asm: autonomously drains Core 1 RX FIFO -> logs to Shared SRAM
-    #         -> triggers 512-sample Logic Analyzer Trace on magic byte 0xA5
-    #         -> forwards byte into Core 0 TX FIFO!
+    # Core 1: UART RX on VIN[0]  (uio_in[0]) + autonomous Shared SRAM logger + Logic Analyzer Trigger
+    #         + Cross-Core TX FIFO bridge into Core 0! (Showcases 2-core autonomous bridge + 2 KB SRAM + Trace!)
     phase_inc = round(2_000_000 * 65536 / 60_000_000)  # 2 Mbps UART (30 cycles/bit)
 
     await host.write_imem(0, 0, load_fw("uart_tx.asm"))
-    await host.write_imem(1, 0, load_fw("uart_rx.asm"))
-    await host.write_imem(2, 0, load_fw("bridge_and_trace.asm"))
+    await host.write_imem(1, 0, load_fw("bridge_and_trace.asm"))
 
     await host.write_csr(0, CSR_MAP["PIN_CFG"],   pack_pin_cfg(out_base=8))
     await host.write_csr(0, CSR_MAP["OUT_MASK"],  1 << 8)
@@ -704,11 +666,11 @@ async def test_09_multicore_bridge_and_logic_analyzer(dut):
     await host.write_csr(1, CSR_MAP["PIN_CFG"],   pack_pin_cfg(in_base=0, auto_snap=1))
     await host.write_csr(1, CSR_MAP["PHASE_INC"], phase_inc)
 
-    # Arm Hardware Trace Engine: base_addr=0x100 (words 256..511/wrap), arm=1!
+    # Arm Hardware Trace Engine: base_addr=0x100 (captures 0x100..0x1FF cleanly), arm=1!
     await host.write_bus(GADDR_TRACE, [(0x100 << 13) | 0x01])
 
     dut.uio_in.value = 0x01  # UART RX idle HIGH
-    await host.set_run(0x07)  # Start Cores 0, 1, 2 simultaneously!
+    await host.set_run(0x03)  # Start Core 0 & Core 1 simultaneously!
     await ClockCycles(dut.clk, 15)
 
     # Send 2 UART bytes (0x42, 0xA5) externally into Core 1's UART RX pin (uio_in[0])
@@ -758,10 +720,10 @@ async def test_10_differential_isa_fuzz(dut):
     # each core's random program via seed-isolated addresses in golden_sim or run 4 seeds with
     # isolated SRAM windows). Let's run 8 full random programs (2 per core, one core at a time
     # for SHMEM isolation + 1 concurrent 4-core stress round without SHMEM collision!).
-    # Run 6 seeds in RTL sim (or 2 seeds in slower Gate-Level Sim) across all 3 cores
+    # Run 6 seeds in RTL sim (or 2 seeds in slower Gate-Level Sim) across both cores
     n_seeds = 2 if os.environ.get("GATES") == "yes" else 6
     for seed in range(n_seeds):
-        core = seed % 3
+        core = seed % 2
         words, expected = generate_random_program(seed=1000 + seed, n_ops=35)
         assert len(words) <= 250
         await host.set_run(0x00, reset_mask=(1 << core))
