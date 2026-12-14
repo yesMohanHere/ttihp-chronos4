@@ -18,6 +18,60 @@ jobs:
         with:
           pdk: ihp-sg13cmos5l # or ihp-sg13g2
 
+      - name: Analyze DRT DRC on failure
+        if: failure()
+        run: |
+          python3 - <<'EOF'
+          import glob, re, collections
+          files = glob.glob("runs/**/tt_um_chronos4.drc", recursive=True)
+          print("DRC files:", files)
+          if not files:
+              raise SystemExit(0)
+          f = sorted(files)[-1]
+          txt = open(f).read()
+          blocks = txt.split("violation type: ")[1:]
+          print(f"Total violation blocks in {f}: {len(blocks)}")
+          by_type = collections.Counter()
+          by_src = collections.Counter()
+          by_grid = collections.Counter()
+          samples = []
+          for b in blocks:
+              lines = b.splitlines()
+              vtype = lines[0].strip()
+              srcs = re.findall(r"srcs:\s*(.+)", b)
+              bbox = re.findall(r"bbox\s*=\s*\(\s*([\d.-]+),\s*([\d.-]+)\s*\)\s*-\s*\(\s*([\d.-]+),\s*([\d.-]+)\s*\)\s*on Layer\s*(\S+)", b)
+              layer = bbox[0][4] if bbox else "?"
+              by_type[(vtype, layer)] += 1
+              if layer == "Metal4":
+                  if len(samples) < 25:
+                      samples.append(b.strip().replace("\n", " | "))
+                  if srcs:
+                      for tok in srcs[0].split():
+                          key = tok.split("/")[0] if "/" in tok else tok
+                          if key.startswith("net:"):
+                              # bucket prefix
+                              p = key.split(".")[0]
+                              by_src[p] += 1
+                          else:
+                              by_src[key[:30]] += 1
+                  if bbox:
+                      x = (float(bbox[0][0]) + float(bbox[0][2])) / 2
+                      y = (float(bbox[0][1]) + float(bbox[0][3])) / 2
+                      by_grid[(int(x // 200) * 200, int(y // 150) * 150)] += 1
+          print("\n=== BY TYPE & LAYER ===")
+          for k, v in by_type.most_common(20):
+              print(f"  {k}: {v}")
+          print("\n=== METAL4 TOP SOURCES ===")
+          for k, v in by_src.most_common(25):
+              print(f"  {k}: {v}")
+          print("\n=== METAL4 (X, Y) HEATMAP (200x150 um bins) ===")
+          for k, v in by_grid.most_common(25):
+              print(f"  x={k[0]}..{k[0]+200}, y={k[1]}..{k[1]+150}: {v}")
+          print("\n=== FIRST 20 METAL4 SAMPLES ===")
+          for s in samples[:20]:
+              print(" ", s)
+          EOF
+
   precheck:
     needs: gds
     runs-on: ubuntu-26.04
