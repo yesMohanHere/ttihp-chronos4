@@ -431,25 +431,34 @@ module chronos4_core #(
     assign imem_ren  = running && (ir_done || branch_taken);
     assign imem_addr = cur_imem_addr;
 
-    // ========================================================================
-    // ALU, Bit-Reverse, Shift-Out & Shift-In Combinational Datapath
-    // ========================================================================
-    reg [31:0] bitrev_rs;
-    integer b;
-    always @(*) begin
-        for (b = 0; b < 32; b = b + 1) begin
-            bitrev_rs[b] = val_rs[31 - b];
-        end
-    end
-
-    // Unified ALU (shared single 32-bit add/sub & barrel shifter across ALU and ALUI)
+    // Unified ALU (shared single 32-bit add/sub & single barrel shifter across ALU and ALUI)
     wire [31:0] alu_b        = (op == `OP_ALUI) ? {24'd0, imm8} : val_rs;
     wire [3:0]  alu_op_eff   = ((op == `OP_ALUI) && (sub == `ALUI_CMP)) ? `ALU_CMP : sub;
     wire        alu_is_sub   = (alu_op_eff == `ALU_SUB) || (alu_op_eff == `ALU_CMP);
+    wire        alu_is_shl   = (alu_op_eff == `ALU_SHL);
     wire [32:0] alu_addsub   = alu_is_sub ? ({1'b0, val_rd} - {1'b0, alu_b})
                                           : ({1'b0, val_rd} + {1'b0, alu_b});
-    wire [31:0] alu_shl_res  = val_rd << alu_b[4:0];
-    wire [31:0] alu_shr_res  = val_rd >> alu_b[4:0];
+
+    // Shared 32-bit bit-reverse + single barrel shifter (SHL via bitrev(bitrev(a) >> n))
+    wire [31:0] bitrev_in  = (op == `OP_MOV) ? val_rs : val_rd;
+    reg  [31:0] bitrev_out;
+    integer b;
+    always @(*) begin
+        for (b = 0; b < 32; b = b + 1) begin
+            bitrev_out[b] = bitrev_in[31 - b];
+        end
+    end
+    wire [31:0] shr_in       = alu_is_shl ? bitrev_out : val_rd;
+    wire [31:0] shr_res      = shr_in >> alu_b[4:0];
+    reg  [31:0] shl_res;
+    always @(*) begin
+        for (b = 0; b < 32; b = b + 1) begin
+            shl_res[b] = shr_res[31 - b];
+        end
+    end
+    wire [31:0] alu_shl_res  = shl_res;
+    wire [31:0] alu_shr_res  = shr_res;
+    wire [31:0] bitrev_rs    = bitrev_out;
 
     reg  [31:0] alu_res;
     reg         alu_carry;
