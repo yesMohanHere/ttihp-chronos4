@@ -1,7 +1,11 @@
 {
   "//": "CHRONOS-4 Tiny Tapeout 8x4 IHP SG13CMOS5L LibreLane Configuration",
 
-  "PL_TARGET_DENSITY_PCT": 75,
+  "PL_TARGET_DENSITY_PCT": 70,
+  "GPL_CELL_PADDING": 1,
+  "DPL_CELL_PADDING": 0,
+  "PL_MAX_DISPLACEMENT_X": 800,
+  "PL_MAX_DISPLACEMENT_Y": 200,
 
   "//": "Area-efficient synthesis: disable ABC pre-placement 100k wireload buffer bloat; OpenROAD Resizer handles post-placement buffering",
   "SYNTH_STRATEGY": "AREA 2",
