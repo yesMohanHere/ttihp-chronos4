@@ -1,7 +1,7 @@
 {
   "//": "CHRONOS-2 Tiny Tapeout 8x4 IHP SG13CMOS5L LibreLane Configuration",
 
-  "PL_TARGET_DENSITY_PCT": 55,
+  "PL_TARGET_DENSITY_PCT": 42,
   "GPL_CELL_PADDING": 1,
   "DPL_CELL_PADDING": 0,
 
@@ -69,6 +69,19 @@
   "ERROR_ON_PDN_VIOLATIONS": 0,
   "RUN_MAGIC_DRC": 0,
   "ERROR_ON_ILLEGAL_OVERLAPS": 0,
+
+  "//": "Keep signal routing off the body of all 3 IHP SRAM macros (leaving ~2.6 um clear along each macro's pin face) to prevent Metal4 shorts against internal SRAM power columns",
+  "ROUTING_OBSTRUCTIONS": [
+    "Metal2 3.36 3.78 420.00 119.9",
+    "Metal3 3.36 3.78 420.00 119.9",
+    "Metal4 3.36 3.78 420.00 119.9",
+    "Metal2 677.76 3.78 1094.40 119.9",
+    "Metal3 677.76 3.78 1094.40 119.9",
+    "Metal4 677.76 3.78 1094.40 119.9",
+    "Metal2 677.76 516.7 1094.40 705.42",
+    "Metal3 677.76 516.7 1094.40 705.42",
+    "Metal4 677.76 516.7 1094.40 705.42"
+  ],
 
   "//": "!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!",
   "//": "!!! DO NOT CHANGE ANYTHING BELOW THIS POINT !!!",
