@@ -4,7 +4,7 @@
   "PL_TARGET_DENSITY_PCT": 52,
   "GPL_CELL_PADDING": 1,
   "DPL_CELL_PADDING": 0,
-  "FP_MACRO_HORIZONTAL_HALO": 4.0,
+  "FP_MACRO_HORIZONTAL_HALO": 6.0,
   "FP_MACRO_VERTICAL_HALO": 4.0,
 
   "//": "Area-efficient synthesis: disable ABC pre-placement 100k wireload buffer bloat; OpenROAD Resizer handles post-placement buffering",
@@ -25,7 +25,7 @@
   "CLOCK_PORT": "clk",
 
   "//": "======== 3 x IHP SRAM Macros (2x 256x32 IMEM + 1x 512x32 Shared SRAM = 4 KB) ========",
-  "//": "Edge-only placement (imem0 bottom-left, shram bottom-right, imem1 top-right) leaves a 797 x 703 um open central sea with zero middle macros",
+  "//": "Contiguous bottom-left block (imem0 @ 3.36, shram @ 430.48, imem1 @ 857.60, all FS with 10.48 um inter-macro gaps < 2*6.0 um halo): zero cells trapped between macros, mathematically zero nets crossing any SRAM!",
   "meta": {
     "flow": "SramClassic",
     "substituting_steps": { "+OpenROAD.GeneratePDN": "Project.ExtendPowerStripes" }
@@ -34,8 +34,8 @@
   "MACROS": {
     "RM_IHPSG13_1P_256x32_c2_bm_bist": {
       "instances": {
-        "imem0": { "location": [3.36,    3.78],   "orientation": "FS" },
-        "imem1": { "location": [1217.28, 585.90], "orientation": "N" }
+        "imem0": { "location": [3.36,   3.78], "orientation": "FS" },
+        "imem1": { "location": [857.60, 3.78], "orientation": "FS" }
       },
       "gds": ["pdk_dir::libs.ref/sg13cmos5l_sram/gds/RM_IHPSG13_1P_256x32_c2_bm_bist.gds"],
       "lef": ["pdk_dir::libs.ref/sg13cmos5l_sram/lef/RM_IHPSG13_1P_256x32_c2_bm_bist.lef"],
@@ -47,7 +47,7 @@
     },
     "RM_IHPSG13_1P_512x32_c2_bm_bist": {
       "instances": {
-        "shram": { "location": [1217.28, 3.78], "orientation": "FS" }
+        "shram": { "location": [430.48, 3.78], "orientation": "FS" }
       },
       "gds": ["pdk_dir::libs.ref/sg13cmos5l_sram/gds/RM_IHPSG13_1P_512x32_c2_bm_bist.gds"],
       "lef": ["pdk_dir::libs.ref/sg13cmos5l_sram/lef/RM_IHPSG13_1P_512x32_c2_bm_bist.lef"],
@@ -74,17 +74,17 @@
   "RUN_MAGIC_DRC": 0,
   "ERROR_ON_ILLEGAL_OVERLAPS": 0,
 
-  "//": "Keep signal routing off the body of all 3 edge-placed IHP SRAM macros (leaving ~2.6 um clear along each macro's pin face)",
+  "//": "Keep signal routing off the body of all 3 contiguous bottom-left IHP SRAM macros (leaving ~2.6 um clear along each macro's top pin face)",
   "ROUTING_OBSTRUCTIONS": [
     "Metal2 3.36 3.78 420.00 119.9",
     "Metal3 3.36 3.78 420.00 119.9",
     "Metal4 3.36 3.78 420.00 119.9",
-    "Metal2 1217.28 3.78 1633.92 192.5",
-    "Metal3 1217.28 3.78 1633.92 192.5",
-    "Metal4 1217.28 3.78 1633.92 192.5",
-    "Metal2 1217.28 588.5 1633.92 704.68",
-    "Metal3 1217.28 588.5 1633.92 704.68",
-    "Metal4 1217.28 588.5 1633.92 704.68"
+    "Metal2 430.48 3.78 847.12 192.5",
+    "Metal3 430.48 3.78 847.12 192.5",
+    "Metal4 430.48 3.78 847.12 192.5",
+    "Metal2 857.60 3.78 1274.24 119.9",
+    "Metal3 857.60 3.78 1274.24 119.9",
+    "Metal4 857.60 3.78 1274.24 119.9"
   ],
 
   "//": "!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!",

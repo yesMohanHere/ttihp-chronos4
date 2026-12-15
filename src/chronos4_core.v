@@ -349,6 +349,18 @@ module chronos4_core #(
         (ex_fire && (fire_delay == 12'd0))
     );
 
+    // Unified ALU (shared single 32-bit add/sub across ALU, ALUI, DJNZ, and SHMEM post-inc!)
+    wire        is_djnz      = (op == `OP_BR) && (sub == `BR_DJNZ);
+    wire        is_post_inc  = is_shmem && shmem_is_post;
+    wire [31:0] alu_a        = is_post_inc ? val_rs : val_rd;
+    wire [31:0] alu_b        = (is_djnz || is_post_inc) ? 32'd1 :
+                               ((op == `OP_ALUI) ? {24'd0, imm8} : val_rs);
+    wire [3:0]  alu_op_eff   = ((op == `OP_ALUI) && (sub == `ALUI_CMP)) ? `ALU_CMP : sub;
+    wire        alu_is_sub   = is_djnz || (!is_post_inc && ((alu_op_eff == `ALU_SUB) || (alu_op_eff == `ALU_CMP)));
+    wire        alu_is_shl   = (alu_op_eff == `ALU_SHL);
+    wire [32:0] alu_addsub   = alu_is_sub ? ({1'b0, alu_a} - {1'b0, alu_b})
+                                          : ({1'b0, alu_a} + {1'b0, alu_b});
+
     // ========================================================================
     // Branch & Hardware Loop Resolution
     // ========================================================================
@@ -367,7 +379,7 @@ module chronos4_core #(
             `BR_JTX_EMPTY:  branch_cond = tx_fifo_empty;
             `BR_JRX_FULL:   branch_cond = rx_fifo_full;
             `BR_JRX_NEMPTY: branch_cond = !rx_fifo_empty;
-            `BR_DJNZ:       branch_cond = ((val_rd - 32'd1) != 32'd0);
+            `BR_DJNZ:       branch_cond = (alu_addsub[31:0] != 32'd0);
             `BR_JEV:        branch_cond = global_ev_in[{1'b0, rs}];
             `BR_CALL:       branch_cond = 1'b1;
             `BR_RET:        branch_cond = 1'b1;
@@ -430,14 +442,6 @@ module chronos4_core #(
 
     assign imem_ren  = running && (ir_done || branch_taken);
     assign imem_addr = cur_imem_addr;
-
-    // Unified ALU (shared single 32-bit add/sub & single barrel shifter across ALU and ALUI)
-    wire [31:0] alu_b        = (op == `OP_ALUI) ? {24'd0, imm8} : val_rs;
-    wire [3:0]  alu_op_eff   = ((op == `OP_ALUI) && (sub == `ALUI_CMP)) ? `ALU_CMP : sub;
-    wire        alu_is_sub   = (alu_op_eff == `ALU_SUB) || (alu_op_eff == `ALU_CMP);
-    wire        alu_is_shl   = (alu_op_eff == `ALU_SHL);
-    wire [32:0] alu_addsub   = alu_is_sub ? ({1'b0, val_rd} - {1'b0, alu_b})
-                                          : ({1'b0, val_rd} + {1'b0, alu_b});
 
     // Shared 32-bit bit-reverse + single barrel shifter (SHL via bitrev(bitrev(a) >> n))
     wire [31:0] bitrev_in  = (op == `OP_MOV) ? val_rs : val_rd;
@@ -728,6 +732,109 @@ module chronos4_core #(
     wire [7:0]  next_oe_comb   = (after_main_oe  & ~side_oe_mask)  | (side_oe_val  & side_oe_mask);
 
     // ========================================================================
+    // Unified Single-Port Register File Writeback (eliminates 4x mux duplication)
+    // ========================================================================
+    wire [31:0] bit_1hot = 32'h0000_0001 << imm8[4:0];
+    wire [31:0] csr_core_rdata = read_csr(imm8[3:0]);
+
+    reg        wb_en;
+    reg  [1:0] wb_idx;
+    reg [31:0] wb_data;
+
+    always @(*) begin
+        wb_en   = 1'b0;
+        wb_idx  = rd;
+        wb_data = 32'h0;
+
+        if (shmem_rd_issue && shmem_is_post) begin
+            wb_en   = 1'b1;
+            wb_idx  = rs;
+            wb_data = alu_addsub[31:0];
+        end else if (shmem_rd_complete) begin
+            wb_en   = 1'b1;
+            wb_idx  = bus_rd_reg;
+            wb_data = bus_rd_is_byte ? {24'd0, bus_rd_byte} : bus_rdata;
+        end else if (ex_fire) begin
+            case (op)
+                `OP_MOV: begin
+                    wb_en = 1'b1;
+                    case (sub)
+                        `MOV_IMM0:   wb_data = {24'd0, imm8};
+                        `MOV_IMM1:   wb_data = {val_rd[31:16], imm8, val_rd[7:0]};
+                        `MOV_IMM2:   wb_data = {val_rd[31:24], imm8, val_rd[15:0]};
+                        `MOV_IMM3:   wb_data = {imm8, val_rd[23:0]};
+                        `MOV_REG:    wb_data = val_rs;
+                        `MOV_CRC:    wb_data = crc_final;
+                        `MOV_BITREV: wb_data = bitrev_rs;
+                        `MOV_STATUS: wb_data = core_status_word;
+                        default:     wb_en   = 1'b0;
+                    endcase
+                end
+                `OP_ALU, `OP_ALUI: begin
+                    wb_en   = alu_writes_rd;
+                    wb_data = alu_res;
+                end
+                `OP_SHOUT: begin
+                    wb_en   = 1'b1;
+                    wb_data = shout_autopull_need ? tx_fifo_dout : shout_next_reg;
+                end
+                `OP_SHIN: begin
+                    wb_en   = 1'b1;
+                    wb_data = shin_autopush_need ? 32'd0 : shin_next_reg;
+                end
+                `OP_IN: begin
+                    wb_en = 1'b1;
+                    case (sub)
+                        `IN_PIN:   wb_data = {31'd0, sel_vin};
+                        `IN_BUS:   wb_data = {16'd0, (shifted_vin & in_bus_mask)};
+                        `IN_RAW:   wb_data = {16'd0, vin};
+                        `IN_EDGES: wb_data = {vin_fall, vin_rise};
+                        default:   wb_en   = 1'b0;
+                    endcase
+                end
+                `OP_BR: begin
+                    if (sub == `BR_DJNZ) begin
+                        wb_en   = 1'b1;
+                        wb_data = alu_addsub[31:0];
+                    end
+                end
+                `OP_FIFO: begin
+                    if (sub == `FIFO_PULL_BLK) begin
+                        wb_en   = 1'b1;
+                        wb_data = tx_fifo_dout;
+                    end else if (sub == `FIFO_PULL_NBLK) begin
+                        wb_en   = 1'b1;
+                        wb_data = (!tx_fifo_empty) ? tx_fifo_dout : regs[2];
+                    end
+                end
+                `OP_SHMEM: begin
+                    if (shmem_is_wr && shmem_is_post) begin
+                        wb_en   = 1'b1;
+                        wb_idx  = rs;
+                        wb_data = alu_addsub[31:0];
+                    end
+                end
+                `OP_CSR: begin
+                    if (sub == `CSR_READ) begin
+                        wb_en   = 1'b1;
+                        wb_data = csr_core_rdata;
+                    end
+                end
+                `OP_BIT: begin
+                    if (sub == `BIT_SET) begin
+                        wb_en   = 1'b1;
+                        wb_data = val_rd | bit_1hot;
+                    end else if (sub == `BIT_CLR) begin
+                        wb_en   = 1'b1;
+                        wb_data = val_rd & ~bit_1hot;
+                    end
+                end
+                default: ;
+            endcase
+        end
+    end
+
+    // ========================================================================
     // Main Sequential State Update
     // ========================================================================
     always @(posedge clk) begin
@@ -812,24 +919,20 @@ module chronos4_core #(
                 wait_cnt <= 12'd0;
             end
 
+            // Unified single-port register file writeback
+            if (wb_en) begin
+                regs[wb_idx] <= wb_data;
+            end
+
             // Shared bus read issue / completion tracking
             if (shmem_rd_issue) begin
                 bus_wait_rvalid <= 1'b1;
                 bus_rd_reg      <= rd;
                 bus_rd_is_byte  <= shmem_is_byte;
                 bus_rd_byte_off <= byte_lane;
-                if (shmem_is_post) begin
-                    regs[rs] <= val_rs + 32'd1;
-                end
             end else if (shmem_rd_complete) begin
                 bus_wait_rvalid <= 1'b0;
-                if (bus_rd_is_byte) begin
-                    regs[bus_rd_reg] <= {24'd0, bus_rd_byte};
-                    flag_z           <= (bus_rd_byte == 8'd0);
-                end else begin
-                    regs[bus_rd_reg] <= bus_rdata;
-                    flag_z           <= (bus_rdata == 32'd0);
-                end
+                flag_z          <= bus_rd_is_byte ? (bus_rd_byte == 8'd0) : (bus_rdata == 32'd0);
             end
 
             // ----------------------------------------------------------------
@@ -920,37 +1023,16 @@ module chronos4_core #(
 
                     `OP_MOV: begin
                         case (sub)
-                            `MOV_IMM0: begin
-                                regs[rd] <= {24'd0, imm8};
-                                flag_z   <= (imm8 == 8'd0);
-                            end
-                            `MOV_IMM1: regs[rd][15:8]  <= imm8;
-                            `MOV_IMM2: regs[rd][23:16] <= imm8;
-                            `MOV_IMM3: regs[rd][31:24] <= imm8;
-                            `MOV_REG: begin
-                                regs[rd] <= val_rs;
-                                flag_z   <= (val_rs == 32'd0);
-                            end
-                            `MOV_CRC: begin
-                                regs[rd] <= crc_final;
-                                flag_z   <= (crc_final == 32'd0);
-                            end
-                            `MOV_BITREV: begin
-                                regs[rd] <= bitrev_rs;
-                                flag_z   <= (bitrev_rs == 32'd0);
-                            end
-                            `MOV_STATUS: begin
-                                regs[rd] <= core_status_word;
-                                flag_z   <= (core_status_word == 32'd0);
-                            end
+                            `MOV_IMM0:   flag_z <= (imm8 == 8'd0);
+                            `MOV_REG:    flag_z <= (val_rs == 32'd0);
+                            `MOV_CRC:    flag_z <= (crc_final == 32'd0);
+                            `MOV_BITREV: flag_z <= (bitrev_rs == 32'd0);
+                            `MOV_STATUS: flag_z <= (core_status_word == 32'd0);
                             default: ;
                         endcase
                     end
 
                     `OP_ALU, `OP_ALUI: begin
-                        if (alu_writes_rd) begin
-                            regs[rd] <= alu_res;
-                        end
                         flag_z <= (alu_res == 32'd0);
                         flag_c <= alu_carry;
                     end
@@ -963,11 +1045,9 @@ module chronos4_core #(
                         last_tx_bit <= shout_bit;
                         flag_z      <= ~shout_bit;
                         if (shout_autopull_need) begin
-                            regs[rd] <= tx_fifo_dout;
-                            osr_cnt  <= 6'd0;
+                            osr_cnt <= 6'd0;
                         end else begin
-                            regs[rd] <= shout_next_reg;
-                            osr_cnt  <= osr_cnt + 6'd1;
+                            osr_cnt <= osr_cnt + 6'd1;
                         end
                     end
 
@@ -976,33 +1056,21 @@ module chronos4_core #(
                         flag_z        <= ~shin_bit;
                         prev_nrzi_pin <= sel_vin;
                         if (shin_autopush_need) begin
-                            regs[rd] <= 32'd0;
-                            isr_cnt  <= 6'd0;
+                            isr_cnt <= 6'd0;
                         end else begin
-                            regs[rd] <= shin_next_reg;
-                            isr_cnt  <= isr_cnt + 6'd1;
+                            isr_cnt <= isr_cnt + 6'd1;
                         end
                     end
 
                     `OP_IN: begin
                         case (sub)
                             `IN_PIN: begin
-                                regs[rd] <= {31'd0, sel_vin};
-                                flag_z   <= ~sel_vin;
+                                flag_z        <= ~sel_vin;
                                 prev_nrzi_pin <= sel_vin;
                             end
-                            `IN_BUS: begin
-                                regs[rd] <= {16'd0, (shifted_vin & in_bus_mask)};
-                                flag_z   <= ((shifted_vin & in_bus_mask) == 16'd0);
-                            end
-                            `IN_RAW: begin
-                                regs[rd] <= {16'd0, vin};
-                                flag_z   <= (vin == 16'd0);
-                            end
-                            `IN_EDGES: begin
-                                regs[rd] <= {vin_fall, vin_rise};
-                                flag_z   <= ({vin_fall, vin_rise} == 32'd0);
-                            end
+                            `IN_BUS:   flag_z <= ((shifted_vin & in_bus_mask) == 16'd0);
+                            `IN_RAW:   flag_z <= (vin == 16'd0);
+                            `IN_EDGES: flag_z <= ({vin_fall, vin_rise} == 32'd0);
                             default: ;
                         endcase
                     end
@@ -1022,26 +1090,22 @@ module chronos4_core #(
 
                     `OP_BR: begin
                         if (sub == `BR_DJNZ) begin
-                            regs[rd] <= val_rd - 32'd1;
-                            flag_z   <= ((val_rd - 32'd1) == 32'd0);
+                            flag_z <= (alu_addsub[31:0] == 32'd0);
                         end
                     end
 
                     `OP_FIFO: begin
                         case (sub)
                             `FIFO_PULL_BLK: begin
-                                regs[rd] <= tx_fifo_dout;
-                                osr_cnt  <= 6'd0;
-                                flag_z   <= (tx_fifo_dout == 32'd0);
+                                osr_cnt <= 6'd0;
+                                flag_z  <= (tx_fifo_dout == 32'd0);
                             end
                             `FIFO_PULL_NBLK: begin
                                 if (!tx_fifo_empty) begin
-                                    regs[rd] <= tx_fifo_dout;
-                                    osr_cnt  <= 6'd0;
-                                    flag_z   <= 1'b0;
+                                    osr_cnt <= 6'd0;
+                                    flag_z  <= 1'b0;
                                 end else begin
-                                    regs[rd] <= regs[2];
-                                    flag_z   <= 1'b1;
+                                    flag_z  <= 1'b1;
                                 end
                             end
                             `FIFO_PUSH_BLK: begin
@@ -1065,15 +1129,11 @@ module chronos4_core #(
                     end
 
                     `OP_SHMEM: begin
-                        if (shmem_is_wr && shmem_is_post) begin
-                            regs[rs] <= val_rs + 32'd1;
-                        end
+                        // Post-increment handled via unified wb_data
                     end
 
                     `OP_CSR: begin
-                        if (sub == `CSR_READ) begin
-                            regs[rd] <= read_csr(imm8[3:0]);
-                        end else if (csr_inst_wr) begin
+                        if (csr_inst_wr) begin
                             case (csr_inst_idx)
                                 `CSR_PIN_CFG:   csr_pin_cfg   <= csr_inst_val[28:0];
                                 `CSR_OUT_MASK:  core_out_mask <= csr_inst_val[14:0];
@@ -1094,12 +1154,9 @@ module chronos4_core #(
                     end
 
                     `OP_BIT: begin
-                        case (sub)
-                            `BIT_TEST: flag_z <= ~val_rd[imm8[4:0]];
-                            `BIT_SET:  regs[rd] <= val_rd |  (32'h1 << imm8[4:0]);
-                            `BIT_CLR:  regs[rd] <= val_rd & ~(32'h1 << imm8[4:0]);
-                            default: ;
-                        endcase
+                        if (sub == `BIT_TEST) begin
+                            flag_z <= ~val_rd[imm8[4:0]];
+                        end
                     end
 
                     `OP_EXT: begin
