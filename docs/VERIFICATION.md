@@ -14,7 +14,7 @@ Because ASIC bugs cannot be patched in silicon after tapeout, CHRONOS was verifi
 | **2. Formal Verification (k-Induction + Cover)** | SymbiYosys (SBY) + `bitwuzla` SMT | Mathematical proofs over all reachable states for `fifo_sync`, `pin_crossbar`, `shared_bus_trace`, and `crc_stuffer` | **PASS (4/4 proven)** |
 | **3. Constrained-Random Differential Fuzzing** | `tools/golden_sim.py` vs RTL (`cocotb`) | Independent Python golden ISA reference model vs CHRONOS RTL across randomized ALU, branch, 1/2-inst hardware loop, bitop, CRC-32, and Shared SRAM programs on both cores | **PASS (6/6 bit-exact)** |
 | **4. End-to-End Protocol Simulation** | `cocotb` 2.1 + Icarus Verilog 14 + official IHP SRAM behavioral models | Full TX↔RX protocol verification at 60 MHz for UART, SPI, I2C (with clock stretching), Low-Speed USB (1.5 Mbps), 10BASE-T Ethernet (10 Mbps), CAN, JTAG, Dual-Core Bridge, and Logic Analyzer Trace | **PASS (10/10 tests)** |
-| **5. Synthesis, Physical P&R & Gate-Level Sim** | Yosys + IHP 130nm `.lib`, Tiny Tapeout LibreLane (`ttihp27a`), KLayout DRC/LVS, GL cocotb | Standard-cell area (`0.268 mm²`, `25.6%` of logic sea), 3-SRAM `ExtendPowerStripes` PDN, 50 MHz slow-corner STA, Precheck, Gate-Level Simulation | **Running in CI** |
+| **5. Synthesis, Physical P&R & Gate-Level Sim** | Yosys + IHP 130nm `.lib`, Tiny Tapeout LibreLane (`ttihp27a`), KLayout DRC, Netgen LVS, Precheck, GL cocotb | `0.260 mm²` stdcells (`24.9%` of logic sea), `0/0/0` GRT overflow, `0` KLayout DRC, `0` LVS, `0` setup/hold across all 3 PVT corners (`35.4`/`56.8`/`87.2 MHz`), `5.47 mW`, **10/10 GL tests PASS** | **PASS (GDS + Precheck + GL 10/10)** |
 
 ---
 
@@ -66,18 +66,32 @@ Mapped with Yosys 0.71 directly against the IHP 130nm `sg13g2_stdcell_typ_1p20V_
 |---|---|---|
 | `2 × RM_IHPSG13_1P_256x32_c2_bm_bist` (IMEM0..1) | `0.099 mm²` (2 KB) | 8.1% |
 | `1 × RM_IHPSG13_1P_512x32_c2_bm_bist` (Shared SRAM) | `0.080 mm²` (2 KB) | 6.5% |
-| `2 × chronos4_core` (incl. 4 × 4-deep 32-bit FIFOs + 2 CRC/Stuffers) | `0.224 mm²` | 18.3% |
+| `2 × chronos4_core` (unified writeback, 4×4-deep FIFOs, 2 CRC/Stuffers) | `0.216 mm²` | 17.6% |
 | `host_spi` + `shared_bus_trace` + `pin_crossbar` | `0.042 mm²` | 3.4% |
-| **Total Standard Cells** (`1,952` FFs) | **`0.268 mm²`** | **21.9% of die (`25.6%` of open logic sea)** |
-| **Total Silicon Footprint (3 SRAMs + Logic)** | **`0.447 mm²`** | **36.5% total utilization** |
+| **Total Standard Cells** (`1,952` FFs) | **`0.260 mm²`** | **21.2% of die (`24.9%` of open logic sea)** |
+| **Total Silicon Footprint (3 SRAMs + Logic)** | **`0.439 mm²`** | **35.8% total utilization** |
+
+### Final Post-P&R Silicon Sign-Off Metrics (Tiny Tapeout `ttihp27a`, IHP SG13CMOS5L)
+
+| Sign-Off Check | Final Measured Result |
+|---|---|
+| **Global Routing (`GRT-0096`)** | `Metal2` `42.23%`, `Metal3` `54.09%`, `Metal4` `8.76%` — **`0 / 0 / 0` overflow** (`36.7%` total) |
+| **Detailed Routing (`OpenROAD.DRT`)** | **`0` DRC violations**, `1.782 m` wirelength, `195,143` vias, `0` antennas, `0` disconnected pins |
+| **Multi-Corner STA (`CLOCK_PERIOD = 32 ns`)** | `nom_slow_1p08V_125C`: **`35.40 MHz`** (`0` viol) · `nom_typ_1p20V_25C`: **`56.85 MHz`** (`0` viol) · `nom_fast_1p32V_m40C`: **`87.24 MHz`** (`0` viol) |
+| **Hold Timing (All 3 Corners)** | **`0` hold violations** (`fast`, `typ`, `slow`) |
+| **IR Drop & Power (`OpenROAD.IRDropReport`)** | **`5.47 mW`**, `1.20 V` supply / `1.20 V` worst-case (`~0 mV` drop), `0` `PSM-0043`/`PSM-0069` errors |
+| **LVS (`Netgen.LVS`)** | **CLEAN (`0` LVS errors)** |
+| **Tiny Tapeout Precheck (Full KLayout SG13CMOS5L DRC)** | **PASS (`0` DRC violations across `5,689,878` polygons, `1,225,257.06 µm²`)** |
+| **Gate-Level Simulation (`gl_test`)** | **10/10 PASS (`FAIL=0, SKIP=0`, `226.7 s`)** on post-P&R `gate_level_netlist.v` + IHP SRAM models |
+| **Interactive 3D GDS Viewer** | [https://yesmohanhere.github.io/ttihp-chronos4/](https://yesmohanhere.github.io/ttihp-chronos4/) |
 
 Physical design iterations through Tiny Tapeout's LibreLane flow on **IHP SG13CMOS5L** directly shaped the final silicon architecture:
-1. **Datapath Refactoring:** Early Yosys profiling caught dynamic pin-indexed loops synthesizing 66 chained barrel shifters/core; unifying them into masked shifts cut core logic area dramatically.
+1. **Datapath Refactoring:** Early Yosys profiling caught dynamic pin-indexed loops synthesizing 66 chained barrel shifters/core (unified into masked shifts) and 4× duplicated register-file writeback muxes/adders (unified into a single writeback port and shared 32-bit adder).
 2. **Eliminating ABC Pre-Placement Buffer Bloat:** LibreLane synthesis logs revealed default/`AREA 3` ABC `100k` wireload buffering inserting 36,163 redundant buffers (`+0.35 mm²`); switching to `SYNTH_STRATEGY: "AREA 2"` with `SYNTH_ABC_BUFFERING: false` and `SYNTH_SIZING: false` cut standard-cell area by ~43%, letting OpenROAD's placement-aware Resizer handle real buffering.
-3. **Solving the 3-Metal (`Metal3` Horizontal) Bottleneck:** SG13CMOS5L provides only 3 signal routing layers (`Metal2` vertical, `Metal3` horizontal, `Metal4` vertical), making **`Metal3` the sole horizontal routing resource** (~210K track segments across `8x4`). Empirical OpenROAD Global Routing runs measured:
-   - **4 cores + 5 SRAMs:** `146.2%` Metal3 demand (`103,743` overflow) — unroutable despite 0 timing violations.
-   - **3 cores + 4 SRAMs + dense array PDN stripes:** `101.1%` Metal3 demand (`32,001` overflow) + 152 Metal4 power stripes — detailed routing timed out at 6h.
-   - **Final 2 cores + 3 SRAMs (4 KB) + standard PDN columns (`EXTEND_STRIPES_SRAM_ARRAY_EVERY_OTHER: false`):** Restores full 4-deep 32-bit TX/RX FIFOs on both cores, cuts standard-cell density to `25.6%` of open sea, stacks `imem1` and `shram` on identical Metal4 columns (`x = 677.76 µm`), and opens a `258 µm` central corridor for fast, zero-congestion 3-metal routing and clean timing/DRC/LVS closure.
+3. **Solving 3-Metal (`Metal3` Horizontal) Routing & Non-Convex Macro Channels:** SG13CMOS5L provides only 3 signal routing layers (`Metal2`–`Metal4`, with `Metal3` as the sole horizontal layer). Iterative P&R experiments showed:
+   - 4 cores + 5 SRAMs (`146%` Metal3) and 3 cores + 4 SRAMs (`101%` Metal3) exceeded 3-metal capacity.
+   - Right-sizing to **2 full cores + 3 hard SRAMs (4 KB)** with 4-deep FIFOs brought global Metal3 demand to ~`68%`, but any non-convex macro layout (a top macro creating a tunnel mouth, or the taller `191 µm` `512×32` `shram` sitting between standard-cell regions) caused `FastRoute` overflow to cut horizontally across `shram` on `Metal4` into internal power columns.
+   - Placing all 3 SRAMs in a **monotonic orthogonally-convex bottom-left staircase** (`shram` at `3.36`, `imem0` at `430.48`, `imem1` at `857.60`, `10.48 µm` gaps `< 2 × 6.0 µm` halo) with `GRT_ADJUSTMENT: 0.20`, `GRT_MACRO_EXTENSION: 1`, `Metal2`–`Metal4` macro `ROUTING_OBSTRUCTIONS`, and `SramClassic` LEF gap trimming (`trim_sram_lef.py`) dropped global routing overflow to **`0 / 0 / 0`** and converged cleanly to **0 DRC, 0 LVS, 0 timing violations, Precheck PASS, and 10/10 Gate-Level Sim PASS**.
 
 ---
 

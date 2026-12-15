@@ -1,6 +1,6 @@
 ## How it works
 
-**CHRONOS** (`tt_um_chronos4`) is an open-source, dual-core, cycle-exact 32-bit VLIW protocol emulator ASIC designed for the Jane Street Protocol Emulator ASIC Competition on IHP 130nm SG13CMOS5L (`8x4` Tiny Tapeout tiles, `1.225 mm²`, `50 MHz` slow-corner sign-off / `60+ MHz` typical).
+**CHRONOS** (`tt_um_chronos4`) is an open-source, dual-core, cycle-exact 32-bit VLIW protocol emulator ASIC designed for the Jane Street Protocol Emulator ASIC Competition on IHP 130nm SG13CMOS5L (`8x4` Tiny Tapeout tiles, `1.225 mm²`, `35.4 MHz` worst-case slow corner / `56.8 MHz` typical / `87.2 MHz` fast, `5.47 mW`).
 
 Instead of hardcoding fixed UART/SPI/I2C blocks, CHRONOS combines **two independent 2-stage (`IF`→`EX`) 32-bit VLIW protocol engines**, **4 KB of hard IHP SRAM (3 macros)**, and general-purpose physical-layer hardware primitives so any serial or packet protocol can be implemented in firmware post-fabrication:
 

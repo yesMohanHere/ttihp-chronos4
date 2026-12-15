@@ -1,10 +1,13 @@
 # CHRONOS: Dual-Core Cycle-Exact VLIW Protocol Emulator ASIC
 
 [![Tiny Tapeout](https://img.shields.io/badge/Tiny%20Tapeout-IHP%20130nm%20CMOS5L%20(8x4)-blue)](https://tinytapeout.com/)
+[![GDS Signoff](https://img.shields.io/badge/Silicon%20Signoff-0%20DRC%20%7C%200%20LVS%20%7C%20Precheck%20PASS%20%7C%20GL%2010%2F10-brightgreen)](https://yesmohanhere.github.io/ttihp-chronos4/)
 [![Protocols](https://img.shields.io/badge/Protocols-UART%20%7C%20SPI%20%7C%20I2C%20%7C%20USB--LS%20%7C%2010BASE--T%20%7C%20CAN%20%7C%20JTAG-brightgreen)](#verified-protocols--firmware)
-[![Verification](https://img.shields.io/badge/Verified-10%2F10%20Cocotb%20%7C%204%2F4%20Formal%20SBY%20%7C%200%20Lint-success)](docs/VERIFICATION.md)
+[![Verification](https://img.shields.io/badge/Verified-10%2F10%20RTL%20%26%20GL%20%7C%204%2F4%20Formal%20SBY%20%7C%200%20Lint-success)](docs/VERIFICATION.md)
 
-**CHRONOS** (`tt_um_chronos4`) is an open-source, fully reprogrammable **dual-core 32-bit VLIW protocol emulator ASIC** designed for the [Jane Street Protocol Emulator ASIC Competition](https://blog.janestreet.com/protocol-emulator-asic-competition/) on **IHP 130nm SG13CMOS5L** (`8x4` Tiny Tapeout tiles, `1.225 mm²`, `50 MHz` slow-corner sign-off / `60+ MHz` typical).
+**CHRONOS** (`tt_um_chronos4`) is an open-source, fully reprogrammable **dual-core 32-bit VLIW protocol emulator ASIC** designed for the [Jane Street Protocol Emulator ASIC Competition](https://blog.janestreet.com/protocol-emulator-asic-competition/) on **IHP 130nm SG13CMOS5L** (`8x4` Tiny Tapeout tiles, `1.225 mm²`, signed off at `35.4 MHz` slow-corner `1.08V/125°C` / **`56.8 MHz` typical `1.20V/25°C`** / **`87.2 MHz` fast**).
+
+> **Interactive 3D GDS Viewer:** [https://yesmohanhere.github.io/ttihp-chronos4/](https://yesmohanhere.github.io/ttihp-chronos4/) — **0 KLayout DRC**, **0 Netgen LVS**, **0/0/0 routing overflow**, **0 setup/hold violations across all 3 PVT corners**, **`5.47 mW`**, and **10/10 Gate-Level Simulation PASS**.
 
 Zero protocols are hardcoded in silicon. Instead, CHRONOS packs **2 independent cycle-exact VLIW cores**, **4 KB of hard IHP SRAM (3 macros)**, **per-core programmable CRC/LFSR + bit-stuffing engines**, **fractional NCO DPLLs**, a **programmable pin crossbar**, **cross-core FIFO mailboxes**, and a **512-sample hardware-triggered logic analyzer** onto a single `8x4` die.
 
@@ -22,7 +25,7 @@ Zero protocols are hardcoded in silicon. Instead, CHRONOS packs **2 independent 
   - Configurable **Bit-Stuffing Monitor** (`ones-only` for USB/HDLC, `identical-bits` for CAN).
   - **Edge-Synced Wait with Timeout (`WAIT_ANY_TMO`)** & **Fractional 16-bit NCO with `AUTO_SNAP`**.
   - **4×32-bit TX & RX FIFOs** per core with single-cycle auto-pull / auto-push streaming.
-- **3-Metal CMOS5L Routability-First Footprint:** `0.179 mm²` (3 hard SRAMs) + `0.268 mm²` standard cells (`25.6%` of open logic sea, `36.5%` total die) engineered specifically for zero-overflow routing across SG13CMOS5L's 3 signal metal layers (`Metal2`–`Metal4`).
+- **3-Metal CMOS5L Tape-Out Proven Footprint:** `0.179 mm²` (3 hard SRAMs in a monotonic bottom-left staircase) + `0.260 mm²` standard cells (`24.9%` of open logic sea, `35.8%` total die), achieving **`0 / 0 / 0` global routing overflow** (`Metal2` `42.2%`, `Metal3` `54.1%`, `Metal4` `8.8%`), **`0` KLayout DRC**, **`0` Netgen LVS**, and **`10/10` Gate-Level Sim PASS**.
 
 ---
 

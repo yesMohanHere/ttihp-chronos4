@@ -1,7 +1,7 @@
 # CHRONOS: Dual-Core Cycle-Exact VLIW Protocol Emulator ASIC
 
 **Target Process:** IHP 130nm SG13CMOS5L via Tiny Tapeout (`8x4` tiles, `1724.16 µm × 710.64 µm` = `1.225 mm²`)  
-**Target Clock:** `50 MHz` slow-corner sign-off (`20 ns` period) / `60+ MHz` typical room-temperature silicon  
+**Post-P&R Sign-Off Clocks:** `35.4 MHz` worst-case `slow_1p08V_125C` (`CLOCK_PERIOD = 32 ns`, `0` violations) / `56.8 MHz` typical `1.20V/25°C` / `87.2 MHz` fast `1.32V/-40°C`  
 **Top Module:** `tt_um_chronos4`
 
 ---
@@ -60,16 +60,17 @@ flowchart TB
 
 Die dimensions from `tt_block_8x4_pgvdd.def`: **`1724.16 µm × 710.64 µm`** (`1.225 mm²`).  
 All 43 signal pins sit on the top-left edge (`y = 710.14 µm`, `x ≈ 20..200 µm`).  
-PDN vertical Metal4 stripes use `FP_PDN_VPITCH = 44.96 µm`, so every SRAM macro is placed at `x = 3.36 + k × 44.96` (`k` divisible by 3 to also align to the `0.48 µm` `CoreSite` grid), and `imem1` + `shram` are stacked on the exact same `x = 677.76 µm` column so they share identical Metal4 power columns via `Project.ExtendPowerStripes`.
+PDN vertical Metal4 stripes use `FP_PDN_VPITCH = 44.96 µm` (`4 × 11.24 µm` IHP SRAM power-column pitch). All three SRAMs are placed in a **monotonic orthogonally-convex staircase flush against the bottom-left edge** (`x = 3.36 + k × 11.24`), separated by tight `10.48 µm` gaps (`< 2 × 6.0 µm` `FP_MACRO_HORIZONTAL_HALO`) so `CutRows` leaves zero standard cells trapped between macros and **zero horizontal or vertical routing paths between any two cells ever intersect an SRAM macro**:
 
 | Instance | Macro Type | Size (µm) | Location `(x, y)` (µm) | Orientation | Role |
 |---|---|---|---|---|---|
-| `imem0` | `RM_IHPSG13_1P_256x32_c2_bm_bist` | `416.64 × 118.78` | `(3.36, 3.78)` | `FS` (pins up) | Core 0 Instruction SRAM (1 KB) |
-| `imem1` | `RM_IHPSG13_1P_256x32_c2_bm_bist` | `416.64 × 118.78` | `(677.76, 3.78)` | `FS` (pins up) | Core 1 Instruction SRAM (1 KB) |
-| `shram` | `RM_IHPSG13_1P_512x32_c2_bm_bist` | `416.64 × 191.34` | `(677.76, 514.08)` | `N` (pins down) | Shared Packet/Trace SRAM (2 KB) |
+| `shram` | `RM_IHPSG13_1P_512x32_c2_bm_bist` | `416.64 × 191.34` | `(3.36, 3.78)` | `FS` (pins up) | Shared Packet/Trace SRAM (2 KB) |
+| `imem0` | `RM_IHPSG13_1P_256x32_c2_bm_bist` | `416.64 × 118.78` | `(430.48, 3.78)` | `FS` (pins up) | Core 0 Instruction SRAM (1 KB) |
+| `imem1` | `RM_IHPSG13_1P_256x32_c2_bm_bist` | `416.64 × 118.78` | `(857.60, 3.78)` | `FS` (pins up) | Core 1 Instruction SRAM (1 KB) |
 
 - **Total SRAM area:** `0.179 mm²` (**14.6%** of die).
-- **Available standard-cell & routing sea:** `1.046 mm²` (**85.4%** of die), featuring a `258 µm`-wide central vertical corridor between `imem0` and `imem1`/`shram`, a `391 µm`-tall horizontal channel between `imem1` and `shram`, a completely clear top-left zone directly beneath all 43 I/O pins, and `630 µm` of open routing space to the right.
+- **Available standard-cell & routing sea:** `1.046 mm²` (**85.4%** of die), forming one unbroken L-shaped open sea (`1,718 × 512 µm` above all 3 macros plus a `447 × 195 µm` right wing), achieving **`0 / 0 / 0` global routing overflow** (`Metal2` `42.2%`, `Metal3` `54.1%`, `Metal4` `8.8%`) and **`0` KLayout DRC violations**.
+- **PDN & IR-Drop Sign-Off:** `Project.ExtendPowerStripes` (`odb_stripes.py`) bridges the tile's Metal4 stripes onto every SRAM's `VDD!`, `VDDARRAY!`, and `VSS!` columns, while `SramClassic` (`trim_sram_lef.py`) trims the LEF-only `Metal4` obstruction band between `VDD!` and `VDDARRAY!` for clean OpenROAD IR-drop checking (`5.47 mW`, `1.20 V` worst-case, `0` `PSM-0043`/`PSM-0069` errors) and **0 Netgen LVS errors**.
 
 ---
 
