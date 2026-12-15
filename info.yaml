@@ -5,7 +5,7 @@ project:
   discord:      ""
   description:  "Dual-core cycle-exact 32-bit VLIW protocol emulator with 4 KB hard SRAM, programmable CRC/bit-stuffer, NCO DPLL, pin crossbar, and logic-analyzer trace"
   language:     "Verilog"
-  clock_hz:     50000000
+  clock_hz:     30000000
 
   # 8x4 tiles on IHP SG13CMOS5L (1724.16 x 710.64 um)
   tiles: "8x4"
