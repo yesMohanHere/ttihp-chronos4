@@ -4,18 +4,19 @@
 test_eth_decoder_*  decoder self-tests on generated waveforms (the chip is not used)
 test_eth_control_*  must pass: they prove that the capture, the decoder and the frame
                     contents are right, so a failing F2 test points at the firmware
-test_F2_*           defect F2. It has one `assert`, for its own symptom. Anything else that
-                    goes wrong raises CheckError, which cocotb does not accept as an
-                    expected failure.
+test_F2_*           regression test for defect F2, a gap in the middle of the preamble
+test_eth_*          further requirements on the firmware
 
-The fix for F2 removes the expect_fail marker.
+test_eth_receiver_tolerance also measures how much jitter the receiver takes. The result is
+only logged. Set RX_SEEDS to the number of frames per point, e.g. RX_SEEDS=40.
 """
 
+import os
 import random
 import zlib
 
 import cocotb
-from cocotb.triggers import RisingEdge
+from cocotb.triggers import ClockCycles, RisingEdge, Timer
 
 from pinmon import eth
 from test import CSR_MAP, assemble, load_fw, pack_crc_cfg, pack_pin_cfg, reset_dut
@@ -29,7 +30,7 @@ FRAME = (bytes.fromhex("ffffffffffff" "020000000001" "88b5")
 
 
 class CheckError(RuntimeError):
-    """The test could not reach its own question. Never an expected failure."""
+    """The test could not reach its own question."""
 
 
 def require(condition, message):
@@ -118,6 +119,12 @@ async def capture_eth_tx(dut, program, fifo_words, quiet=600, limit=20_000):
     await host.set_run(0x03)
     await task
     return samples
+
+
+def idle_runs(samples):
+    """[(first, end)] sample numbers of every stretch with both pins low."""
+    edges = [0] + [i for i in range(1, len(samples)) if samples[i] != samples[i - 1]] + [len(samples)]
+    return [(a, b) for a, b in zip(edges, edges[1:]) if samples[a] == (0, 0)]
 
 
 async def send(dut, octets):
@@ -251,7 +258,7 @@ async def test_eth_decoder_rejects_framing_errors(dut):
 
 
 # ---------------------------------------------------------------------------
-# Controls: pass today
+# Controls
 # ---------------------------------------------------------------------------
 
 @cocotb.test()
@@ -268,8 +275,8 @@ async def test_eth_control_ideal_frame_from_the_chip(dut):
 
 @cocotb.test()
 async def test_eth_control_frame_contents(dut):
-    """Everything in the firmware's frame except the preamble timing is right: delimiter,
-    data, FCS, bit timing after the preamble, and the idle signal."""
+    """Everything in the firmware's frame apart from the preamble timing, which has its own
+    test: delimiter, data, FCS, bit timing after the preamble, and the idle signal."""
     result = await send(dut, FRAME)
     assert [f.octets for f in result.frames] == [FRAME], report(result)
     assert result.frames[0].fcs == zlib.crc32(FRAME)
@@ -282,10 +289,115 @@ async def test_eth_control_frame_contents(dut):
 # Defect F2
 # ---------------------------------------------------------------------------
 
-@cocotb.test(expect_fail=True)
+@cocotb.test()
 async def test_F2_eth_preamble_intervals(dut):
     result = await send(dut, FRAME)
     require([f.octets for f in result.frames] == [FRAME], report(result))
     errors = [v for v in result.having("interval") if v.field.startswith("preamble")]
     assert not errors, f"F2: gap in the preamble: {errors[0]}"
     require(not result.violations, report(result))
+
+
+# ---------------------------------------------------------------------------
+# Interframe gap
+# ---------------------------------------------------------------------------
+
+@cocotb.test()
+async def test_eth_interframe_gap(dut):
+    """Frames that are already queued still leave at least 9.6 us apart, whichever way the
+    line enters idle, and every one of them is complete."""
+    rng = random.Random(96)
+    frames = [rng.randbytes(60) for _ in range(4)]
+    require({eth.frame_bits(f)[-1] for f in frames[:-1]} == {0, 1}, "pick another seed")
+    fifo = [w for f in frames for w in [len(f) // 4] + words(f)]
+    samples = await capture_eth_tx(dut, load_fw("eth10b_tx.asm"), fifo, quiet=2000,
+                                   limit=20_000 * len(frames))
+    result = eth.decode(samples, CLK_NS)
+    require([f.octets for f in result.frames] == frames, report(result))
+    gaps = [b - a for a, b in idle_runs(samples)[1:-1]]
+    dut._log.info(f"{len(frames)} queued frames, line idle between them for {gaps} clocks")
+    errors = result.having("gap")
+    assert not errors, f"frames too close together:\n" + "\n".join(map(str, errors))
+    assert not result.violations, report(result)
+
+
+# ---------------------------------------------------------------------------
+# Receiver
+# ---------------------------------------------------------------------------
+
+# Core 0 moves everything the receiver pushes from core 1's RX FIFO to shared SRAM
+# (FIFO_STAT bit 10: core 1 RX FIFO empty). The number of words ends up in word 0x1FF.
+DRAIN = """
+    mov32 r3, 0x208
+    mov32 r2, 0x1FF
+    movi r1, 0
+next:
+    stw r1, r2, 0
+wait:
+    ldw r0, r3, 0
+    bit_test r0, 10
+    jnz wait
+    mov32 r0, 0x205
+    ldw r0, r0, 0
+    stw_post r0, r1
+    jmp next
+"""
+RESIDUE = 0xDEBB20E3        # CRC register after a good frame and its FCS, without final XOR
+CLK_PS = 16_666             # reset_dut() runs the clock at this period
+
+
+async def receive(dut, host, octets, ppm, jitter_ns, rng):
+    """Play one ideal frame on RX+ and return the words the firmware delivers. The bit time
+    differs by `ppm` from 6 clocks of the chip, the frame starts at a random clock phase,
+    and every edge moves by its own uniform +/-`jitter_ns`."""
+    await host.set_run(0, reset_mask=3)
+    await host.write_csr(1, CSR_MAP["CRC_XOR"], 0)
+    await host.write_csr(1, CSR_MAP["CRC_CFG"], pack_crc_cfg(lsb_first=1, width=32))
+    await host.write_csr(1, CSR_MAP["PIN_CFG"], pack_pin_cfg(in_base=0))
+    await host.write_csr(1, CSR_MAP["WAIT_TMO"], 10)
+    await host.set_run(0x03)
+    await ClockCycles(dut.clk, 20)
+
+    await Timer(rng.randrange(1, CLK_PS), unit="ps")
+    scale = 6 * CLK_PS / eth.BIT_NS * (1 + ppm * 1e-6)      # ps per nominal ns
+    parts = eth.segments(eth.frame_bits(octets))
+    now = edge = 0
+    level = 0
+    for (value, ns), (following, _) in zip(parts, parts[1:] + [(0, 0.0)]):
+        if value != level:
+            dut.uio_in.value = int(value > 0)
+            level = value
+        edge += ns * scale
+        if following != value:
+            target = round(edge + 1000 * rng.uniform(-jitter_ns, jitter_ns))
+            await Timer(target - now, unit="ps")
+            now = target
+    dut.uio_in.value = 0
+    await Timer(1, unit="us")
+    await RisingEdge(dut.clk)
+    count = (await host.read_bus(0x1FF, 1))[0]
+    return await host.read_bus(0x000, min(count, 64)) if count else []
+
+
+@cocotb.test()
+async def test_eth_receiver_tolerance(dut):
+    seeds = int(os.environ.get("RX_SEEDS", "0"))
+    points = [(ppm, jitter, seeds or 4, jitter == 0) for ppm in (0, 100, -100)
+              for jitter in ((0, 5, 10, 15) if seeds else (0,))]
+    host = await reset_dut(dut)
+    await host.write_imem(0, 0, assemble(DRAIN))
+    await host.write_imem(1, 0, load_fw("eth10b_rx.asm"))
+    failed = []
+    for ppm, jitter, n, must_pass in points:
+        good = []
+        for seed in range(n):
+            rng = random.Random(seed)
+            octets = rng.randbytes(60)
+            got = await receive(dut, host, octets, ppm, jitter, rng)
+            if got == words(octets) + [zlib.crc32(octets), RESIDUE]:
+                good.append(seed)
+        dut._log.info(f"RX {ppm:+d} ppm, jitter +/-{jitter} ns: {len(good)}/{n} frames good, "
+                      f"seeds 0 to {n - 1}, good seeds {good}")
+        if must_pass and len(good) < n:
+            failed.append((ppm, jitter, len(good), n))
+    assert not failed, f"clean frames lost (ppm, jitter, good, sent): {failed}"
