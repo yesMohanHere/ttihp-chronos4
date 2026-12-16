@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // CHRONOS-4 Firmware: 10BASE-T Ethernet (10.000 Mbps @ 60 MHz = 6 cycles/bit) Receiver
 //
-// Self-Clocked Manchester Recovery with +-16% Clock/Jitter Tolerance & Live CRC-32:
+// Self-Clocked Manchester Recovery & Live CRC-32:
+//   - Measured edge jitter tolerance at 0 and +-100 ppm bit rate offset (40 frames per point):
+//     +-5 ns: no frame lost. +-10 ns: 26 to 32 of 40 received. +-15 ns: 0 to 9 of 40 received.
 //   - Mid-bit transition every 6 cycles (rising = 1, falling = 0)
 //   - Optional bit-boundary transition at t = +3 cycles (cleanly ignored!)
 //   - SFD match -> CRC-32 accumulation -> auto-push 32-bit words to RX FIFO -> EOP timeout!
