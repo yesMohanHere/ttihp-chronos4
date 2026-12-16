@@ -7,8 +7,9 @@ test_eth_control_*  must pass: they prove that the capture, the decoder and the 
 test_F2_*           regression test for defect F2, a gap in the middle of the preamble
 test_eth_*          further requirements on the firmware
 
-test_eth_receiver_tolerance also measures how much jitter the receiver takes. The result is
-only logged. Set RX_SEEDS to the number of frames per point, e.g. RX_SEEDS=40.
+test_eth_receiver_jitter_5ns requires frames with +/-5 ns of edge jitter to be received.
+test_eth_receiver_tolerance also measures how much more jitter the receiver takes. The result
+is only logged. Set RX_SEEDS to the number of frames per point, e.g. RX_SEEDS=40.
 """
 
 import os
@@ -379,23 +380,55 @@ async def receive(dut, host, octets, ppm, jitter_ns, rng):
     return await host.read_bus(0x000, min(count, 64)) if count else []
 
 
+async def start_receiver(dut):
+    host = await reset_dut(dut)
+    await host.write_imem(0, 0, assemble(DRAIN))
+    await host.write_imem(1, 0, load_fw("eth10b_rx.asm"))
+    return host
+
+
+async def good_seeds(dut, host, ppm, jitter_ns, seeds):
+    """Send one frame per seed and return the seeds whose frame arrived complete: all data,
+    the FCS and the CRC residue."""
+    good = []
+    for seed in seeds:
+        rng = random.Random(seed)
+        octets = rng.randbytes(60)
+        got = await receive(dut, host, octets, ppm, jitter_ns, rng)
+        if got == words(octets) + [zlib.crc32(octets), RESIDUE]:
+            good.append(seed)
+    return good
+
+
+# Seeds 8, 10, 22 and 28 put a late bit boundary after the first data bit. A receiver that waits
+# for the next edge 4 clocks after that bit's edge, not 5, takes the boundary for a data bit.
+JITTER_SEEDS = (0, 1, 2, 3, 8, 10, 22, 28)
+
+
+@cocotb.test()
+async def test_eth_receiver_jitter_5ns(dut):
+    """With every edge moved by up to +/-5 ns, a bit boundary comes at most 60 ns (3.6 clocks)
+    after the last mid-bit edge and the next mid-bit edge at least 90 ns (5.4 clocks) after it.
+    The receiver can tell them apart, so it must not lose a frame."""
+    host = await start_receiver(dut)
+    lost = {}
+    for ppm in (0, 100, -100):
+        good = await good_seeds(dut, host, ppm, 5, JITTER_SEEDS)
+        dut._log.info(f"RX {ppm:+d} ppm, jitter +/-5 ns: {len(good)}/{len(JITTER_SEEDS)} frames good")
+        if len(good) < len(JITTER_SEEDS):
+            lost[ppm] = [seed for seed in JITTER_SEEDS if seed not in good]
+    assert not lost, f"frames lost at +/-5 ns jitter, {{ppm: seeds}}: {lost}"
+
+
 @cocotb.test()
 async def test_eth_receiver_tolerance(dut):
     seeds = int(os.environ.get("RX_SEEDS", "0"))
     points = [(ppm, jitter, seeds or 4, jitter == 0) for ppm in (0, 100, -100)
               for jitter in ((0, 5, 10, 15) if seeds else (0,))]
-    host = await reset_dut(dut)
-    await host.write_imem(0, 0, assemble(DRAIN))
-    await host.write_imem(1, 0, load_fw("eth10b_rx.asm"))
+    host = await start_receiver(dut)
     failed = []
     for ppm, jitter, n, must_pass in points:
-        good = []
-        for seed in range(n):
-            rng = random.Random(seed)
-            octets = rng.randbytes(60)
-            got = await receive(dut, host, octets, ppm, jitter, rng)
-            if got == words(octets) + [zlib.crc32(octets), RESIDUE]:
-                good.append(seed)
+        good = await good_seeds(dut, host, ppm, jitter, range(n))
         dut._log.info(f"RX {ppm:+d} ppm, jitter +/-{jitter} ns: {len(good)}/{n} frames good, "
                       f"seeds 0 to {n - 1}, good seeds {good}")
         if must_pass and len(good) < n:

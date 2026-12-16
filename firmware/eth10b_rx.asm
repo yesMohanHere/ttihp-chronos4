@@ -21,8 +21,9 @@ sfd_hunt:
     csrwi SHIFTER_CNT, 0            // t=4: Reset isr_cnt = 0 for clean 32-bit auto-push!
     // Bit 0 of payload (armed at t=5, edge arrives at t=6!)
     wait_any_tmo 0                  // t=5..6: Catch payload bit 0 mid-bit edge
-    shin_lsb_edge_auto r1, 0 aux(rx) [1] // t=7,8: Shift bit 0 + step CRC-32
-    loop_inf rx_end                 // t=9: Arm zero-overhead loop (skips t=9 boundary edge!)
+    shin_lsb_edge_auto r1, 0 aux(rx) [2] // t=7,8,9: Shift bit 0 + step CRC-32
+    loop_inf rx_end                 // t=10: Arm loop; next wait at t=11, 5 cycles after the edge as in
+                                    // rx_bit, so a boundary edge that comes late (t=10) is skipped too
 
 rx_bit:
     wait_any_tmo 0                  // t=0: Catch mid-bit edge (or EOP timeout!)
