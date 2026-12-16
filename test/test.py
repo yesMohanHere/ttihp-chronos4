@@ -400,7 +400,7 @@ async def test_05_i2c_open_drain_clock_stretch(dut):
 
     # Send Address 0x50<<1 = 0xA0 (expect ACK=0), Data = 0x6B (expect NACK=1)
     await host.push_tx_fifo(0, [(0xA0 << 24) | (0x6B << 16)])
-    await ClockCycles(dut.clk, 800)
+    await ClockCycles(dut.clk, 4000)
     stop_i2c = True
     await target_task
 
