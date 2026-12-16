@@ -4,20 +4,21 @@
 test_usb_decoder_*  decoder self-tests on generated waveforms (the chip is not used)
 test_usb_control_*  must pass: they prove that the capture, the decoder and the packet
                     contents are right, so a failing F3 test points at the firmware
-test_F3_*           defect F3, one test per symptom. Each has one `assert`, for its own
-                    symptom. Anything else that goes wrong raises CheckError, which cocotb
-                    does not accept as an expected failure.
+test_F3_*           regression tests for defect F3, uneven bits and no output enable
+test_usb_*          further requirements on the firmware
 
-The fix for F3 removes the two expect_fail markers.
+test_usb_receiver_tolerance also measures how much clock offset the receiver takes. The
+result is only logged. Set RX_SEEDS to the number of packets per point, e.g. RX_SEEDS=40.
 
 D+ and D- are on uio[0] and uio[1], the only pins that have an output enable. A real bus
 cannot be shared without one.
 """
 
+import os
 import random
 
 import cocotb
-from cocotb.triggers import RisingEdge
+from cocotb.triggers import ClockCycles, RisingEdge, Timer
 
 from pinmon import usb
 from test import CSR_MAP, assemble, load_fw, pack_crc_cfg, pack_pin_cfg, reset_dut
@@ -34,7 +35,7 @@ PACKETS = (
 
 
 class CheckError(RuntimeError):
-    """The test could not reach its own question. Never an expected failure."""
+    """The test could not reach its own question."""
 
 
 def require(condition, message):
@@ -300,7 +301,7 @@ async def test_usb_decoder_checks_output_enable(dut):
 
 
 # ---------------------------------------------------------------------------
-# Controls: pass today
+# Controls
 # ---------------------------------------------------------------------------
 
 @cocotb.test()
@@ -339,7 +340,7 @@ async def test_usb_control_packet_contents(dut):
 # Defect F3
 # ---------------------------------------------------------------------------
 
-@cocotb.test(expect_fail=True)
+@cocotb.test()
 async def test_F3_usb_bit_intervals(dut):
     """Limits of a downstream-facing port, since the firmware does not restrict its role.
     A fixed firmware may send the exact bit time, so nothing here needs the wider limits."""
@@ -351,7 +352,7 @@ async def test_F3_usb_bit_intervals(dut):
     assert not errors, f"F3: uneven bit times:\n{report(errors)}"
 
 
-@cocotb.test(expect_fail=True)
+@cocotb.test()
 async def test_F3_usb_output_enable(dut):
     pid, data = PACKETS[0]
     cap, result = await send(dut, pid, data)
@@ -359,3 +360,158 @@ async def test_F3_usb_output_enable(dut):
     errors = usb.check_drive(result, cap.oe, CLK_NS)
     assert not errors, f"F3: output enable is not driven: {report(errors)}"
     require(contents(usb.decode(cap.line(), CLK_NS)) == [(pid, data)], "packet not visible on the bus")
+
+
+# ---------------------------------------------------------------------------
+# Exact timing
+# ---------------------------------------------------------------------------
+
+BIT_CLKS = 40
+
+
+def stuff_places(pid, data):
+    """Where the stuff bits of a packet fall: (field, right after the last bit of a byte).
+    Every place takes another path through the firmware."""
+    places = set()
+    ones = 0
+    bits = usb.packet_bits(pid, data)[8:]
+    for i, b in enumerate([1] + bits):          # the 1 that ends SYNC counts
+        ones = ones + 1 if b else 0
+        if ones == 6:
+            ones = 0
+            byte = (i - 1) // 8
+            field = ("PID" if byte == 0 else "data" if byte < len(data) else
+                     "last data" if byte == len(data) else
+                     "CRC low" if byte == len(data) + 1 else "CRC high")
+            places.add((field, i % 8 == 0))
+    return places
+
+
+def timing_packets():
+    """Data packets of every length that together have a stuff bit in every possible place.
+    The PID cannot hold six 1s, so it never has one."""
+    wanted = {(field, end) for field in ("data", "last data", "CRC low", "CRC high")
+              for end in (False, True)}
+    packets = [(DATA0, bytes(n)) for n in range(9)]
+    rng = random.Random(40)
+    while wanted:
+        data = bytes(rng.choice((0xFF, 0xFC, 0x3F, rng.getrandbits(8))) for _ in range(rng.randint(1, 8)))
+        found = stuff_places(DATA1, data) & wanted
+        if found:
+            packets.append((DATA1, data))
+            wanted -= found
+    return packets
+
+
+@cocotb.test()
+async def test_usb_exact_timing(dut):
+    """Queued packets with a stuff bit in every possible place: every interval on the pins is
+    a whole number of 40-clock bits, SE0 is 80 clocks, and the drivers switch off 40 clocks
+    later. The limits of the decoder would let single clocks pass."""
+    packets = timing_packets()
+    fifo = [w for pid, data in packets for w in (1 + len(data), pid, *data)]
+    cap = await capture_usb_tx(dut, load_fw("usb_ls_tx.asm"), fifo, limit=200_000)
+    result = usb.decode(cap.out, CLK_NS)
+    require(contents(result) == packets, report(result.violations))
+
+    edges = [i for i in range(1, len(cap.out)) if cap.out[i] != cap.out[i - 1]]
+    errors = []
+    gaps = []
+    for a, b in zip(edges, edges[1:]):
+        if cap.out[a] == usb.SE0:
+            if b - a != 2 * BIT_CLKS:
+                errors.append(f"clock {a}: SE0 lasts {b - a} clocks")
+        elif cap.out[a - 1] == usb.SE0:
+            gaps.append(b - a)                  # idle J between two packets
+        elif (b - a) % BIT_CLKS:
+            errors.append(f"clock {a}: {b - a} clocks between edges")
+    starts = [round(p.start_ns / CLK_NS) for p in result.packets]
+    ends = [round(p.end_ns / CLK_NS) for p in result.packets]
+    on = [i for i in range(1, len(cap.oe)) if cap.oe[i] != (0, 0) and cap.oe[i - 1] == (0, 0)]
+    off = [i for i in range(1, len(cap.oe)) if cap.oe[i] == (0, 0) and cap.oe[i - 1] != (0, 0)]
+    dut._log.info(f"{len(packets)} packets, {sum(p.stuff_bits for p in result.packets)} stuff bits, "
+                  f"{len(edges)} edges; idle J between packets {sorted(set(gaps))} clocks; drivers on "
+                  f"{sorted({s - i for s, i in zip(starts, on)})} clocks before the first K, off "
+                  f"{sorted({i - e for e, i in zip(ends, off)})} clocks after SE0")
+    assert not errors, f"{len(errors)} intervals are not exact:\n" + "\n".join(errors[:20])
+    assert len(on) == len(packets) and [i - e for e, i in zip(ends, off)] == [BIT_CLKS] * len(packets)
+    errors = result.violations + usb.check_drive(result, cap.oe, CLK_NS)
+    assert not errors, report(errors)
+    on_bus = usb.decode(cap.line(), CLK_NS)
+    assert contents(on_bus) == packets and not on_bus.violations, report(on_bus.violations)
+
+
+# ---------------------------------------------------------------------------
+# Receiver
+# ---------------------------------------------------------------------------
+
+# Core 0 moves everything the receiver pushes from core 1's RX FIFO to shared SRAM
+# (FIFO_STAT bit 10: core 1 RX FIFO empty). The number of words ends up in word 0x1FF.
+DRAIN = """
+    mov32 r3, 0x208
+    mov32 r2, 0x1FF
+    movi r1, 0
+next:
+    stw r1, r2, 0
+wait:
+    ldw r0, r3, 0
+    bit_test r0, 10
+    jnz wait
+    mov32 r0, 0x205
+    ldw r0, r0, 0
+    stw_post r0, r1
+    jmp next
+"""
+EOP_WORD = 0xE0F04FFE       # marker, and the CRC16 after a good packet and its CRC
+CLK_PS = 16_666             # reset_dut() runs the clock at this period
+
+
+async def receive(dut, host, pid, data, offset, rng):
+    """Play one ideal packet on D+/D- and return the words the firmware delivers. The bit
+    time differs by `offset` from 40 clocks of the chip, and the packet starts at a random
+    clock phase."""
+    await host.set_run(0, reset_mask=3)
+    await host.write_csr(1, CSR_MAP["CRC_POLY"], 0xA001)
+    await host.write_csr(1, CSR_MAP["CRC_CFG"], pack_crc_cfg(lsb_first=1, width=16, stuff_lim=6))
+    await host.write_csr(1, CSR_MAP["PIN_CFG"], pack_pin_cfg(in_base=0))
+    dut.uio_in.value = 0b10                     # idle J
+    await host.set_run(0x03)
+    await ClockCycles(dut.clk, 20)
+
+    await Timer(rng.randrange(1, CLK_PS), unit="ps")
+    now = edge = 0
+    for (dp, dm), ns in usb.segments(usb.stuff(usb.packet_bits(pid, data))):
+        dut.uio_in.value = dp | dm << 1
+        edge += ns / usb.BIT_NS * BIT_CLKS * CLK_PS * (1 + offset)
+        await Timer(round(edge) - now, unit="ps")
+        now = round(edge)
+    await Timer(5, unit="us")
+    await RisingEdge(dut.clk)
+    count = (await host.read_bus(0x1FF, 1))[0]
+    return await host.read_bus(0x000, min(count, 64)) if count else []
+
+
+@cocotb.test()
+async def test_usb_receiver_tolerance(dut):
+    seeds = int(os.environ.get("RX_SEEDS", "0"))
+    offsets = (0, 0.0025, -0.0025, 0.005, -0.005, 0.01, -0.01, 0.015, -0.015) if seeds else (0,)
+    host = await reset_dut(dut)
+    await host.write_imem(0, 0, assemble(DRAIN))
+    await host.write_imem(1, 0, load_fw("usb_ls_rx.asm"))
+    failed = []
+    for size in (2, 8):
+        for offset in offsets:
+            n = seeds or 8
+            good = []
+            for seed in range(n):
+                rng = random.Random(seed)
+                pid, data = rng.choice((DATA0, DATA1)), rng.randbytes(size)
+                crc = usb.crc16(usb.to_bits(data))
+                got = await receive(dut, host, pid, data, offset, rng)
+                if got == [pid, *data, crc & 0xFF, crc >> 8, EOP_WORD]:
+                    good.append(seed)
+            dut._log.info(f"RX {size} data bytes, bit time {100 * offset:+.2f} %: {len(good)}/{n} packets "
+                          f"good, seeds 0 to {n - 1}, good seeds {good}")
+            if offset == 0 and len(good) < n:
+                failed.append((size, len(good), n))
+    assert not failed, f"packets lost without a clock offset (bytes, good, sent): {failed}"
