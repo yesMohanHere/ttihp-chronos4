@@ -7,6 +7,9 @@
 //   0x02: Burst Read  IMEM    [0x02][core:8][addr:8][dummy][r3][r2][r1][r0]...
 //   0x03: Burst Write Bus     [0x03][addr_hi:8][addr_lo:8][w3][w2][w1][w0]...
 //   0x04: Burst Read  Bus     [0x04][addr_hi:8][addr_lo:8][dummy][r3][r2][r1][r0]...
+//         A burst reads consecutive shared SRAM words (0x000..0x1FF). At 0x200 and above, where a
+//         read can pop a FIFO, each SPI frame does exactly one bus read: further bytes repeat the
+//         last word.
 //   0x05: Write Core CSR      [0x05][core:8][csr:8][w3][w2][w1][w0]
 //   0x06: Read  Core CSR      [0x06][core:8][csr:8][dummy][r3][r2][r1][r0]
 //   0x07: Quick Global Status [0x07][dummy][s3][s2][s1][s0]
@@ -104,6 +107,10 @@ module host_spi (
     reg        imem_rd_d1;
 
     wire [7:0] rx_byte = {rx_shift, mosi_bit};
+
+    // Burst reads prefetch the next word, which is only allowed while it is still shared SRAM
+    wire [9:0] bus_addr_next = bus_addr + 10'd1;
+    wire       bus_prefetch  = !bus_addr[9] && !bus_addr_next[9];
 
     always @(posedge clk) begin
         if (!rst_n) begin
@@ -296,12 +303,12 @@ module host_spi (
                             ST_RD_DATA: begin
                                 if (byte_idx == 2'd3) begin
                                     byte_idx <= 2'd0;
-                                    // Prefetch next word for burst read!
+                                    // Prefetch next word for burst read (never from a FIFO)
                                     if (cmd == `HCMD_IMEM_RD) begin
                                         imem_addr     <= imem_addr + 8'd1;
                                         imem_rd_pulse <= 1'b1;
-                                    end else if (cmd == `HCMD_BUS_RD) begin
-                                        bus_addr <= bus_addr + 10'd1;
+                                    end else if ((cmd == `HCMD_BUS_RD) && bus_prefetch) begin
+                                        bus_addr <= bus_addr_next;
                                         bus_we   <= 1'b0;
                                         bus_req  <= 1'b1;
                                     end
@@ -322,7 +329,7 @@ module host_spi (
                 if (bus_req && bus_we && bus_gnt) begin
                     // Do not auto-increment when streaming into a fixed FIFO mailbox (addr >= 0x200)
                     if (!bus_addr[9]) begin
-                        bus_addr <= bus_addr + 10'd1;
+                        bus_addr <= bus_addr_next;
                     end
                 end
             end

@@ -129,6 +129,7 @@
 `define SHM_STW_POST   4'h3
 `define SHM_LDB        4'h4
 `define SHM_STB        4'h5
+// 4'h6..4'hF: reserved, no operation
 
 // OP_CSR (0xD)
 `define CSR_WRITE      4'h0
@@ -149,7 +150,7 @@
 `define CSR_PIN_CFG     4'h0
 `define CSR_OUT_MASK    4'h1
 `define CSR_OE_MASK     4'h2
-`define CSR_PHASE_INC   4'h3
+`define CSR_PHASE_INC   4'h3  // [15:0] increment / 65536, [23:16] extra fraction / 256 of that
 `define CSR_WAIT_TMO    4'h4
 `define CSR_CRC_POLY    4'h5
 `define CSR_CRC_INIT    4'h6

@@ -7,7 +7,7 @@
 //   - 4-deep hardware call/return stack
 //   - Parallel VLIW Side-Set (up to 4 pins, VOUT or VOE or Differential/SE0)
 //   - Parallel AUX trigger (CRC-32/16/15/8/5 + Bit-Stuffer + Event pulse)
-//   - Fractional 16-bit NCO phase timer with optional edge phase-snap
+//   - Fractional 24-bit NCO phase timer with optional edge phase-snap
 //   - Edge-triggered WAIT with configurable timeout (for EOP / idle / break)
 //   - 4x32 TX FIFO & 4x32 RX FIFO with optional Auto-Pull / Auto-Push
 
@@ -94,7 +94,7 @@ module chronos4_core #(
 
     // CSRs
     reg [28:0] csr_pin_cfg;
-    reg [15:0] csr_phase_inc;
+    reg [23:0] csr_phase_inc;   // {extra fraction [23:16], increment [15:0]}, see below
     reg [11:0] csr_wait_tmo;
     reg [31:0] csr_crc_poly;
     reg        csr_crc_init_ones;
@@ -116,11 +116,11 @@ module chronos4_core #(
     wire [5:0] isr_limit = (cfg_isr_thresh == 5'd0) ? 6'd32 : {1'b0, cfg_isr_thresh};
 
     // Hardware Zero-Overhead Loop State
-    reg        loop_en;
+    reg        loop_en;         // armed: at least one wrap back to loop_start is left
     reg        loop_inf;
     reg [7:0]  loop_start;
     reg [7:0]  loop_end;
-    reg [13:0] loop_cnt;
+    reg [13:0] loop_cnt;        // wraps left = passes left - 1 (unused when loop_inf)
 
     // 2-Deep Hardware Call Stack
     reg [7:0]  call_stack [0:1];
@@ -132,6 +132,7 @@ module chronos4_core #(
     reg [7:0]  ex_pc;
     reg        sram_valid;
     reg        ir_valid;
+    reg        ex_wraps;        // EX holds the loop-end instruction; IF already went to loop_start
     reg [31:0] ir_reg;
     reg [11:0] delay_cnt;
     reg [11:0] wait_cnt;
@@ -140,9 +141,17 @@ module chronos4_core #(
     reg        bus_rd_is_byte;
     reg [1:0]  bus_rd_byte_off;
 
-    // Fractional NCO Phase Accumulator
+    // Fractional NCO Phase Accumulator (24 bits: phase_acc and, below it, phase_frac)
+    // f_tick = f_clk * (PHASE_INC[15:0] + PHASE_INC[23:16] / 256) / 65536
+    // PHASE_INC[15:0] has the weight it had with the 16-bit accumulator, so a value below 0x10000
+    // gives exactly the same ticks. PHASE_INC[23:16] adds finer steps below it. Example for
+    // 9600 baud at 60 MHz: 10.486 = 10 + 124/256, so PHASE_INC = 0x7C000A.
+    // The carry out of phase_frac is registered and counts one cycle later. This keeps the 8
+    // extra bits out of the path from phase_tick to ex_fire and does not change the mean rate.
     reg [15:0] phase_acc;
-    wire [16:0] phase_sum = {1'b0, phase_acc} + {1'b0, csr_phase_inc};
+    reg [7:0]  phase_frac;
+    reg        phase_frac_c;
+    wire [16:0] phase_sum = {1'b0, phase_acc} + {1'b0, csr_phase_inc[15:0]} + {16'd0, phase_frac_c};
     wire        phase_tick = phase_sum[16];
 
     // ========================================================================
@@ -324,10 +333,13 @@ module chronos4_core #(
     assign bus_wmask = shmem_is_byte ? (4'b0001 << byte_lane) : 4'b1111;
 
     wire bus_stall = bus_wait_rvalid ? !bus_rvalid :
-                     (is_shmem && (shmem_is_wr ? !bus_gnt : 1'b1));
+                     (is_shmem && (shmem_is_rd || (shmem_is_wr && !bus_gnt)));
     // Note: For reads, when bus_gnt arrives on cycle T, we enter bus_wait_rvalid=1
     // (still holding IF), and on cycle T+1 when bus_rvalid arrives, bus_stall=0
     // so EX finishes and captures bus_rdata!
+    // A write to a full mailbox gets no grant until there is room, so the core stalls here.
+    // Reserved sub-ops (neither read nor write) never stall: they retire as a no-op. DELAY,
+    // side-set and AUX still take effect.
 
     wire ex_can_start = running && ir_valid && (delay_cnt == 12'd0) && !bus_wait_rvalid;
     wire ex_stall     = wait_stall || fifo_stall || bus_stall;
@@ -390,10 +402,22 @@ module chronos4_core #(
     wire branch_taken = ex_fire && is_br && branch_cond;
     wire [7:0] branch_target = (sub == `BR_RET) ? call_stack[call_sp - 1'b1] : imm8;
 
-    // Hardware Loop Setup Decode
-    wire is_loop_cmd   = ex_fire && (op == `OP_LOOP) && (sub != `LOOP_CANCEL);
-    wire is_loop_cancel = ex_fire && (op == `OP_LOOP) && (sub == `LOOP_CANCEL);
-    wire loop_cmd_inf  = is_loop_cmd && (sub == `LOOP_INF);
+    // ------------------------------------------------------------------------
+    // Hardware loops
+    //
+    // The count belongs to the EXECUTION of the loop-end instruction, not to its fetch:
+    //   - When the loop-end instruction moves from the SRAM output into EX, the next fetch goes to
+    //     loop_start if a wrap is left. This is what makes the loop zero-overhead. `ex_wraps`
+    //     remembers that decision for as long as the instruction stays in EX.
+    //   - The count changes when that instruction completes (ex_fire, once per instruction however
+    //     long it stalls) without taking a branch. A taken branch flushes the speculative fetch
+    //     and leaves the count alone, also when it leaves the loop or lands on the loop end.
+    //   - LOOP and LOOP_CANCEL replace the loop state and always continue in sequence, so neither
+    //     ever acts as a loop end.
+    // ------------------------------------------------------------------------
+    wire is_loop_op      = (op == `OP_LOOP);
+    wire loop_cmd_inf    = (sub == `LOOP_INF);
+    wire [7:0] ex_next_pc = ex_pc + 8'd1;
 
     reg [13:0] loop_cmd_cnt_raw;
     always @(*) begin
@@ -403,42 +427,32 @@ module chronos4_core #(
             `LOOP_IMM4: loop_cmd_cnt_raw = {10'd0, rd, rs} + 14'd1;
             `LOOP_32:   loop_cmd_cnt_raw = 14'd32;
             `LOOP_8:    loop_cmd_cnt_raw = 14'd8;
-            `LOOP_INF:  loop_cmd_cnt_raw = 14'd1;
-            default:    loop_cmd_cnt_raw = 14'd0;
+            default:    loop_cmd_cnt_raw = 14'd0; // LOOP_INF, LOOP_CANCEL and reserved
         endcase
     end
 
-    // Zero-overhead 1-instruction loop detection:
-    // When LOOP at ex_pc sets loop_start = ex_pc + 1 == imm8 (1-inst body),
-    // IMEM[ex_pc+1] is already in imem_rdata (sram_pc == ex_pc+1) and fetch_pc == ex_pc+2.
-    // Redirect THIS cycle's SRAM read to loop_start if count > 1 (or infinite)!
-    wire [7:0] loop_new_start = ex_pc + 8'd1;
-    wire       loop_is_1inst  = is_loop_cmd && (imm8 == loop_new_start);
-    wire       loop_1inst_redir = loop_is_1inst && (loop_cmd_inf || (loop_cmd_cnt_raw > 14'd1));
+    // Loop state as the instruction in EX leaves it, assuming that it completes now and takes no
+    // branch. In a 1-instruction loop the next copy enters EX on this same cycle, so the fetch
+    // below needs the new value. ex_unfired is used instead of ex_fire to keep the late stall
+    // signals out of the fetch address: if EX is stalled, there is no fetch and no update.
+    wire        ex_unfired    = ir_valid && (delay_cnt == 12'd0);
+    wire        ex_sets_loop  = ex_unfired && is_loop_op;
+    wire        ex_uses_wrap  = ex_unfired && ex_wraps;
 
-    // Effective loop state for fetch_pc advance on this cycle:
-    // For 1-inst loops, loop_1inst_redir already fetches iteration 2 on this cycle,
-    // so remaining wraps = count - 2 (while 2+-inst loops have count - 1 wraps).
-    wire        eff_loop_en    = is_loop_cancel ? 1'b0 :
-                                 (is_loop_cmd ? (loop_cmd_inf ||
-                                                 (loop_is_1inst ? (loop_cmd_cnt_raw > 14'd2) :
-                                                                  (loop_cmd_cnt_raw > 14'd1)))
-                                              : loop_en);
-    wire        eff_loop_inf   = is_loop_cmd ? loop_cmd_inf : loop_inf;
-    wire [7:0]  eff_loop_start = is_loop_cmd ? loop_new_start : loop_start;
-    wire [7:0]  eff_loop_end   = is_loop_cmd ? imm8 : loop_end;
-    wire [13:0] eff_loop_cnt   = is_loop_cmd ?
-                                 (loop_cmd_inf ? 14'd1 :
-                                  (loop_is_1inst ? ((loop_cmd_cnt_raw > 14'd2) ? (loop_cmd_cnt_raw - 14'd2) : 14'd0)
-                                                 : (loop_cmd_cnt_raw - 14'd1)))
-                                 : loop_cnt;
+    wire        nxt_loop_en    = ex_sets_loop ? (loop_cmd_inf || (loop_cmd_cnt_raw > 14'd1)) :
+                                 ex_uses_wrap ? (loop_inf || (loop_cnt != 14'd1)) :
+                                                loop_en;
+    wire [7:0]  nxt_loop_start = ex_sets_loop ? ex_next_pc : loop_start;
+    wire [7:0]  nxt_loop_end   = ex_sets_loop ? imm8       : loop_end;
 
-    wire [7:0] cur_imem_addr = branch_taken     ? branch_target :
-                               loop_1inst_redir ? loop_new_start :
-                                                  fetch_pc;
+    // The instruction at the SRAM output is the loop end and has to wrap. Its opcode is checked
+    // because a LOOP sitting on the end of an older loop replaces that loop instead.
+    wire        loop_wrap_now  = sram_valid && nxt_loop_en && (sram_pc == nxt_loop_end) &&
+                                 (imem_rdata[31:28] != `OP_LOOP);
 
-    wire loop_wrap_now = eff_loop_en && (cur_imem_addr == eff_loop_end) &&
-                         (eff_loop_inf || (eff_loop_cnt != 14'd0));
+    wire [7:0] cur_imem_addr = branch_taken  ? branch_target  :
+                               loop_wrap_now ? nxt_loop_start :
+                                               fetch_pc;
 
     assign imem_ren  = running && (ir_done || branch_taken);
     assign imem_addr = cur_imem_addr;
@@ -575,29 +589,46 @@ module chronos4_core #(
     // ========================================================================
     // CSR Read Mux (Shared between Host SPI and Core CSRR)
     // ========================================================================
+    // Every readable register is a function argument (through csr_view). A function that reads
+    // module registers directly is not re-evaluated in simulation when only the register changes.
+    wire [32*12-1:0] csr_view;
+    assign csr_view[32*`CSR_PIN_CFG     +: 32] = {3'b0, csr_pin_cfg};
+    assign csr_view[32*`CSR_OUT_MASK    +: 32] = {17'b0, core_out_mask};
+    assign csr_view[32*`CSR_OE_MASK     +: 32] = {24'b0, core_oe_mask};
+    assign csr_view[32*`CSR_PHASE_INC   +: 32] = {8'b0, csr_phase_inc};
+    assign csr_view[32*`CSR_WAIT_TMO    +: 32] = {20'b0, csr_wait_tmo};
+    assign csr_view[32*`CSR_CRC_POLY    +: 32] = csr_crc_poly;
+    assign csr_view[32*`CSR_CRC_INIT    +: 32] = {32{csr_crc_init_ones}};
+    assign csr_view[32*`CSR_CRC_XOR     +: 32] = {32{csr_crc_xor_ones}};
+    assign csr_view[32*`CSR_CRC_CFG     +: 32] = {20'b0, csr_crc_cfg};
+    assign csr_view[32*`CSR_CRC_VAL     +: 32] = crc_reg;
+    assign csr_view[32*`CSR_SHIFTER_CNT +: 32] = {20'b0, isr_cnt, osr_cnt};
+    assign csr_view[32*`CSR_PC_CUR      +: 32] = {24'b0, fetch_pc};
+
     function [31:0] read_csr;
-        input [3:0] idx;
+        input [3:0]         idx;
+        input [32*12-1:0]   view;
         begin
             case (idx)
-                `CSR_PIN_CFG:     read_csr = {3'b0, csr_pin_cfg};
-                `CSR_OUT_MASK:    read_csr = {17'b0, core_out_mask};
-                `CSR_OE_MASK:     read_csr = {24'b0, core_oe_mask};
-                `CSR_PHASE_INC:   read_csr = {16'b0, csr_phase_inc};
-                `CSR_WAIT_TMO:    read_csr = {20'b0, csr_wait_tmo};
-                `CSR_CRC_POLY:    read_csr = csr_crc_poly;
-                `CSR_CRC_INIT:    read_csr = {32{csr_crc_init_ones}};
-                `CSR_CRC_XOR:     read_csr = {32{csr_crc_xor_ones}};
-                `CSR_CRC_CFG:     read_csr = {20'b0, csr_crc_cfg};
-                `CSR_CRC_VAL:     read_csr = crc_reg;
-                `CSR_SHIFTER_CNT: read_csr = {20'b0, isr_cnt, osr_cnt};
-                `CSR_PC_CUR:      read_csr = {24'b0, fetch_pc};
+                `CSR_PIN_CFG:     read_csr = view[32*`CSR_PIN_CFG     +: 32];
+                `CSR_OUT_MASK:    read_csr = view[32*`CSR_OUT_MASK    +: 32];
+                `CSR_OE_MASK:     read_csr = view[32*`CSR_OE_MASK     +: 32];
+                `CSR_PHASE_INC:   read_csr = view[32*`CSR_PHASE_INC   +: 32];
+                `CSR_WAIT_TMO:    read_csr = view[32*`CSR_WAIT_TMO    +: 32];
+                `CSR_CRC_POLY:    read_csr = view[32*`CSR_CRC_POLY    +: 32];
+                `CSR_CRC_INIT:    read_csr = view[32*`CSR_CRC_INIT    +: 32];
+                `CSR_CRC_XOR:     read_csr = view[32*`CSR_CRC_XOR     +: 32];
+                `CSR_CRC_CFG:     read_csr = view[32*`CSR_CRC_CFG     +: 32];
+                `CSR_CRC_VAL:     read_csr = view[32*`CSR_CRC_VAL     +: 32];
+                `CSR_SHIFTER_CNT: read_csr = view[32*`CSR_SHIFTER_CNT +: 32];
+                `CSR_PC_CUR:      read_csr = view[32*`CSR_PC_CUR      +: 32];
                 default:          read_csr = 32'h0;
             endcase
         end
     endfunction
 
     always @(*) begin
-        hcsr_rdata = read_csr(hcsr_addr);
+        hcsr_rdata = read_csr(hcsr_addr, csr_view);
     end
 
     // Helper for IN_BUS mask
@@ -735,7 +766,7 @@ module chronos4_core #(
     // Unified Single-Port Register File Writeback (eliminates 4x mux duplication)
     // ========================================================================
     wire [31:0] bit_1hot = 32'h0000_0001 << imm8[4:0];
-    wire [31:0] csr_core_rdata = read_csr(imm8[3:0]);
+    wire [31:0] csr_core_rdata = read_csr(imm8[3:0], csr_view);
 
     reg        wb_en;
     reg  [1:0] wb_idx;
@@ -859,7 +890,7 @@ module chronos4_core #(
             core_oe_mask    <= 8'h0;
             core_out        <= 15'h0;
             core_oe         <= 8'h0;
-            csr_phase_inc     <= 16'h0;
+            csr_phase_inc     <= 24'h0;
             csr_wait_tmo      <= 12'h0;
             csr_crc_poly      <= 32'hEDB8_8320;
             csr_crc_init_ones <= 1'b1;
@@ -881,6 +912,7 @@ module chronos4_core #(
             ex_pc             <= 8'd0;
             sram_valid        <= 1'b0;
             ir_valid          <= 1'b0;
+            ex_wraps          <= 1'b0;
             ir_reg            <= 32'h0;
             delay_cnt         <= 12'd0;
             wait_cnt          <= 12'd0;
@@ -889,6 +921,8 @@ module chronos4_core #(
             bus_rd_is_byte  <= 1'b0;
             bus_rd_byte_off <= 2'd0;
             phase_acc       <= 16'h0;
+            phase_frac      <= 8'h0;
+            phase_frac_c    <= 1'b0;
         end else begin
             // Clear self-halt whenever host turns run_en off
             if (!run_en) begin
@@ -905,6 +939,7 @@ module chronos4_core #(
             // Fractional NCO ticks continuously while running
             if (running) begin
                 phase_acc <= phase_sum[15:0];
+                {phase_frac_c, phase_frac} <= {1'b0, phase_frac} + {1'b0, csr_phase_inc[23:16]};
             end
 
             // Delay countdown
@@ -943,11 +978,11 @@ module chronos4_core #(
                     // Taken branch flushes prefetched instruction in SRAM output
                     ir_valid   <= 1'b0;
                     sram_valid <= 1'b1;
-                    sram_pc    <= branch_target;
-                    fetch_pc   <= branch_target + 8'd1;
+                    sram_pc    <= cur_imem_addr;
+                    fetch_pc   <= cur_imem_addr + 8'd1;
                     delay_cnt  <= 12'd0;
                     if (sub == `BR_CALL) begin
-                        call_stack[call_sp] <= ex_pc + 8'd1;
+                        call_stack[call_sp] <= ex_next_pc;
                         call_sp             <= call_sp + 1'b1;
                     end else if (sub == `BR_RET) begin
                         call_sp <= call_sp - 1'b1;
@@ -956,46 +991,23 @@ module chronos4_core #(
                     ir_reg     <= imem_rdata;
                     ir_valid   <= sram_valid;
                     ex_pc      <= sram_pc;
+                    ex_wraps   <= loop_wrap_now;
 
                     sram_valid <= 1'b1;
                     sram_pc    <= cur_imem_addr;
+                    fetch_pc   <= cur_imem_addr + 8'd1;
+                end
 
-                    if (loop_wrap_now) begin
-                        fetch_pc <= eff_loop_start;
-                        if (eff_loop_inf) begin
-                            loop_en  <= 1'b1;
-                            loop_inf <= 1'b1;
-                            loop_cnt <= 14'd1;
-                        end else if (eff_loop_cnt == 14'd1) begin
-                            loop_en  <= 1'b0;
-                            loop_cnt <= 14'd0;
-                        end else begin
-                            loop_en  <= 1'b1;
-                            loop_cnt <= eff_loop_cnt - 14'd1;
-                        end
-                        loop_start <= eff_loop_start;
-                        loop_end   <= eff_loop_end;
-                    end else begin
-                        fetch_pc <= cur_imem_addr + 8'd1;
-                        if (is_loop_cmd) begin
-                            loop_en    <= eff_loop_en;
-                            loop_inf   <= eff_loop_inf;
-                            loop_start <= eff_loop_start;
-                            loop_end   <= eff_loop_end;
-                            loop_cnt   <= eff_loop_cnt;
-                        end else if (is_loop_cancel) begin
-                            loop_en <= 1'b0;
-                        end
+                if (ex_fire && !branch_taken) begin
+                    loop_en <= nxt_loop_en;
+                    if (is_loop_op) begin
+                        loop_inf   <= loop_cmd_inf;
+                        loop_start <= nxt_loop_start;
+                        loop_end   <= nxt_loop_end;
+                        loop_cnt   <= loop_cmd_cnt_raw - 14'd1;
+                    end else if (ex_wraps && !loop_inf) begin
+                        loop_cnt <= loop_cnt - 14'd1;
                     end
-                end else if (is_loop_cmd) begin
-                    // LOOP with non-zero delay still latches loop parameters
-                    loop_en    <= eff_loop_en;
-                    loop_inf   <= eff_loop_inf;
-                    loop_start <= eff_loop_start;
-                    loop_end   <= eff_loop_end;
-                    loop_cnt   <= eff_loop_cnt;
-                end else if (is_loop_cancel) begin
-                    loop_en <= 1'b0;
                 end
             end
 
@@ -1015,8 +1027,8 @@ module chronos4_core #(
                     `OP_SYS: begin
                         case (sub)
                             `SYS_HALT:       halted_reg <= 1'b1;
-                            `SYS_PHASE_RST:  phase_acc  <= {imm8, 8'h00};
-                            `SYS_PHASE_SNAP: phase_acc  <= 16'h8000;
+                            `SYS_PHASE_RST:  {phase_acc, phase_frac_c, phase_frac} <= {imm8, 8'h00, 9'h0};
+                            `SYS_PHASE_SNAP: {phase_acc, phase_frac_c, phase_frac} <= {16'h8000, 9'h0};
                             default: ;
                         endcase
                     end
@@ -1082,7 +1094,7 @@ module chronos4_core #(
                                 flag_edge_dir <= sel_vin_rise ? 1'b1 : 1'b0;
                                 prev_nrzi_pin <= sel_vin;
                                 if (cfg_auto_snap) begin
-                                    phase_acc <= 16'h8000;
+                                    {phase_acc, phase_frac_c, phase_frac} <= {16'h8000, 9'h0};
                                 end
                             end
                         end
@@ -1138,7 +1150,7 @@ module chronos4_core #(
                                 `CSR_PIN_CFG:   csr_pin_cfg   <= csr_inst_val[28:0];
                                 `CSR_OUT_MASK:  core_out_mask <= csr_inst_val[14:0];
                                 `CSR_OE_MASK:   core_oe_mask  <= csr_inst_val[7:0];
-                                `CSR_PHASE_INC: csr_phase_inc <= csr_inst_val[15:0];
+                                `CSR_PHASE_INC: csr_phase_inc <= csr_inst_val[23:0];
                                 `CSR_WAIT_TMO:  csr_wait_tmo      <= csr_inst_val[11:0];
                                 `CSR_CRC_POLY:  csr_crc_poly      <= csr_inst_val;
                                 `CSR_CRC_INIT:  csr_crc_init_ones <= |csr_inst_val;
@@ -1176,7 +1188,7 @@ module chronos4_core #(
                     `CSR_PIN_CFG:   csr_pin_cfg   <= hcsr_wdata[28:0];
                     `CSR_OUT_MASK:  core_out_mask <= hcsr_wdata[14:0];
                     `CSR_OE_MASK:   core_oe_mask  <= hcsr_wdata[7:0];
-                    `CSR_PHASE_INC: csr_phase_inc <= hcsr_wdata[15:0];
+                    `CSR_PHASE_INC: csr_phase_inc <= hcsr_wdata[23:0];
                     `CSR_WAIT_TMO:  csr_wait_tmo      <= hcsr_wdata[11:0];
                     `CSR_CRC_POLY:  csr_crc_poly      <= hcsr_wdata;
                     `CSR_CRC_INIT:  csr_crc_init_ones <= |hcsr_wdata;

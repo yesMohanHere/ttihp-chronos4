@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // Programmable Pin Crossbar, Per-Pin 2-FF Synchronizers, and Edge Detectors.
 //
+// Input latency: a pin is seen by the cores 2 clock edges after it changed, or 1 edge with its
+// sync_en bit cleared. The cores never see a raw pin, which keeps the pad delay out of their
+// timing paths. With the bypass there is no metastability protection, so use it only for inputs
+// that are synchronous to clk, such as the data line of a bus clocked by this chip.
+//
 // Virtual Input Bus VIN[15:0]:
 //   VIN[7:0]   = uio_in[7:0]
 //   VIN[12:8]  = ui_in[7:3]
@@ -23,7 +28,7 @@ module pin_crossbar (
     input  wire [7:0]  ui_in,
     input  wire [7:0]  uio_in,
 
-    // Per-pin 2-FF synchronizer enable (default all 1s)
+    // Per-pin synchronizer select (default all 1s): 1 = 2 flops, 0 = 1 flop
     input  wire [15:0] sync_en,
 
     // Core 0..3 output & OE proposals + ownership masks
@@ -63,8 +68,8 @@ module pin_crossbar (
     reg [15:0] sync_ff2;
     reg [15:0] vin_prev;
 
-    // Selected input: either 2-FF synchronized or direct raw (for low-latency sync slave)
-    assign vin = (sync_en & sync_ff2) | (~sync_en & raw_in);
+    // Selected input: second synchronizer flop, or the first one for lower latency
+    assign vin = (sync_en & sync_ff2) | (~sync_en & sync_ff1);
 
     always @(posedge clk) begin
         if (!rst_n) begin
