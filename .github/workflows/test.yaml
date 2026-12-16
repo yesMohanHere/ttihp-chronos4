@@ -132,11 +132,9 @@ jobs:
         with:
           fetch-depth: 0
       - name: Install formal tools
-        run: sudo apt-get update && sudo apt-get install -y yosys boolector
-      - name: Install SymbiYosys
-        run: |
-          git clone --depth 1 https://github.com/YosysHQ/sby.git "$RUNNER_TEMP/sby"
-          sudo make -C "$RUNNER_TEMP/sby" install
+        uses: YosysHQ/setup-oss-cad-suite@v4
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
       - name: Run ${{ matrix.proof }}
         run: sby -f "${{ matrix.proof }}"
         working-directory: formal
