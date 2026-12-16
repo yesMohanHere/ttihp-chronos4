@@ -101,19 +101,6 @@ jobs:
           python-version: '3.11'
       - name: Install pytest
         run: pip install pytest
-      - name: Temporary proof that a failing test fails CI
-        run: |
-          python3 - <<'PY'
-          from pathlib import Path
-
-          test_path = Path("test/unit/ci_failure_proof_test.py")
-          test_path.parent.mkdir(parents=True, exist_ok=True)
-          test_path.write_text(
-              "def test_ci_failure_proof():\n"
-              "    assert False, 'intentional CI red-run proof'\n"
-          )
-          PY
-          python -m pytest -q test/unit/ci_failure_proof_test.py
       - name: Run unit tests when present
         shell: bash
         run: |
