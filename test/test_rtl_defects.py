@@ -848,7 +848,7 @@ async def check_no_op(dut, host, op: int, sub: int, flags: int) -> list:
     return wrong
 
 
-@cocotb.test(expect_fail=True)
+@cocotb.test()
 async def test_R7_reserved_shmem_is_a_no_op(dut):
     """SHMEM sub-ops 0x6-0xF retire as a no-op and honour DELAY, side-set and AUX."""
     host = await reset_dut(dut)

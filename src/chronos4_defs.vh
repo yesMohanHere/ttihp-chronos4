@@ -129,6 +129,7 @@
 `define SHM_STW_POST   4'h3
 `define SHM_LDB        4'h4
 `define SHM_STB        4'h5
+// 4'h6..4'hF: reserved, no operation
 
 // OP_CSR (0xD)
 `define CSR_WRITE      4'h0

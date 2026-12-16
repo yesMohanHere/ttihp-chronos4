@@ -325,11 +325,13 @@ module chronos4_core #(
     assign bus_wmask = shmem_is_byte ? (4'b0001 << byte_lane) : 4'b1111;
 
     wire bus_stall = bus_wait_rvalid ? !bus_rvalid :
-                     (is_shmem && (shmem_is_wr ? !bus_gnt : 1'b1));
+                     (is_shmem && (shmem_is_rd || (shmem_is_wr && !bus_gnt)));
     // Note: For reads, when bus_gnt arrives on cycle T, we enter bus_wait_rvalid=1
     // (still holding IF), and on cycle T+1 when bus_rvalid arrives, bus_stall=0
     // so EX finishes and captures bus_rdata!
     // A write to a full mailbox gets no grant until there is room, so the core stalls here.
+    // Reserved sub-ops (neither read nor write) never stall: they retire as a no-op. DELAY,
+    // side-set and AUX still take effect.
 
     wire ex_can_start = running && ir_valid && (delay_cnt == 12'd0) && !bus_wait_rvalid;
     wire ex_stall     = wait_stall || fifo_stall || bus_stall;
