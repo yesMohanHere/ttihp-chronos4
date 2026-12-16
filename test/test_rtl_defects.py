@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Directed tests for the confirmed RTL defects R1-R5 and R7 (R6 is in test_rtl_trace.py).
+"""Directed tests for the confirmed RTL defects R1-R5, R7 and S2 (R6 is in test_rtl_trace.py).
 
 Every defect has
   * one asserting test, `test_R<n>_...`, that states the REQUIRED behaviour and is marked
@@ -134,7 +134,7 @@ async def run_loop_cases(dut, cases) -> list:
     return wrong
 
 
-@cocotb.test(expect_fail=True)
+@cocotb.test()
 async def test_R1_branch_to_loop_end_keeps_looping(dut):
     """A branch whose target is the loop-end instruction must not leave the loop."""
     wrong = await run_loop_cases(dut, [
@@ -235,7 +235,7 @@ async def test_R1_control_loops_without_branch_to_end(dut):
     assert not wrong, "control: " + "; ".join(wrong)
 
 
-@cocotb.test(expect_fail=True)
+@cocotb.test()
 async def test_R2_taken_branch_keeps_loop_count(dut):
     """A taken branch just before, or at, the loop end must not use up a loop count."""
     wrong = await run_loop_cases(dut, [
@@ -327,7 +327,7 @@ async def test_R2_control_branch_away_from_loop_end(dut):
     assert not wrong, "control: " + "; ".join(wrong)
 
 
-@cocotb.test(expect_fail=True)
+@cocotb.test()
 async def test_R3_delay_on_loop_keeps_count(dut):
     """DELAY on LOOP must not change how often a 1-instruction body runs."""
     wrong = await run_loop_cases(dut, [
@@ -396,6 +396,115 @@ async def test_R3_control_loop_without_delay(dut):
         """, 17),
     ])
     assert not wrong, "control: " + "; ".join(wrong)
+
+
+# ============================================================================
+# S2: a counted LOOP after LOOP_INF
+# ============================================================================
+def counted_loop(body: int, count: int = 5) -> str:
+    """A counted loop of `body` instructions that adds body * count to R0."""
+    return f"loop_imm {count}, e\n" + "addi r0, 1\n" * (body - 1) + "e: addi r0, 1\n"
+
+
+# Pass 3 of the infinite loop leaves it through a branch, so it is still armed at `out`.
+LEAVE_LOOP_INF = """
+    movi r0, 0
+    loop_inf i
+    addi r0, 1
+    cmpi r0, 3
+    jz out
+i:  nop
+out: movi r0, 0
+"""
+
+
+async def run_after_stopped_loop_inf(dut, bodies) -> list:
+    """Stop core 0 inside an infinite loop and load a counted loop, without a core reset."""
+    host = await reset_dut(dut)
+    wrong = []
+    for body in bodies:
+        name = f"stop in LOOP_INF, reload, body {body}"
+        await load(host, 0, "loop_inf i\n nop\ni: nop\n halt")
+        await host.set_run(1)
+        await ClockCycles(dut.clk, 40)
+        require(not await halted(host, 0), f"{name}: the infinite loop ended")
+        await host.set_run(0)
+        await host.write_imem(0, 0, assemble("movi r0, 0\n" + counted_loop(body) + TAIL) + [0] * 4)
+        await host.write_csr(0, CSR_MAP["PC_CUR"], 0)
+        await host.write_bus(RESULT, [SENTINEL])
+        await host.set_run(1)
+        await ClockCycles(dut.clk, 200)
+        is_halted = await halted(host, 0)
+        got = (await host.read_bus(RESULT, 1))[0]
+        dut._log.info(f"{name}: R0={got} expected={5 * body} halted={is_halted}")
+        if not is_halted:
+            wrong.append(f"{name}: core did not halt, expected R0={5 * body}")
+        elif got != 5 * body:
+            wrong.append(f"{name}: RTL R0={got}, expected {5 * body}")
+    return wrong
+
+
+@cocotb.test()
+async def test_S2_counted_loop_replaces_infinite_loop(dut):
+    """A new LOOP replaces the old one, so a counted loop after LOOP_INF ends."""
+    wrong = await run_loop_cases(dut, [
+        (f"LOOP_INF, {how}, counted loop with body {body}",
+         LEAVE_LOOP_INF + cancel + counted_loop(body), 5 * body)
+        for how, cancel in (("left by a branch", ""), ("LOOP_CANCEL", "loop_cancel\n"))
+        for body in (1, 2)
+    ])
+    wrong += await run_after_stopped_loop_inf(dut, (1, 2))
+    assert not wrong, "S2 counted loop after LOOP_INF never ends: " + "; ".join(wrong)
+
+
+@cocotb.test()
+async def test_S2_control_longer_body_after_infinite_loop(dut):
+    """The same sequences with a 3-instruction body, and with a core reset in between."""
+    wrong = await run_loop_cases(dut, [
+        ("infinite loop, then a core reset", LEAVE_LOOP_INF, 0),
+        ("counted loop with body 1 after the reset", "movi r0, 0\n" + counted_loop(1), 5),
+        ("LOOP_INF, left by a branch, counted loop with body 3",
+         LEAVE_LOOP_INF + counted_loop(3), 15),
+        ("LOOP_INF, LOOP_CANCEL, counted loop with body 3",
+         LEAVE_LOOP_INF + "loop_cancel\n" + counted_loop(3), 15),
+    ])
+    wrong += await run_after_stopped_loop_inf(dut, (3,))
+    assert not wrong, "control: " + "; ".join(wrong)
+
+
+@cocotb.test()
+async def test_loop_replaced_at_the_end_of_another_loop(dut):
+    """A LOOP on the end of an armed loop replaces it, and never counts as its own loop end."""
+    wrong = await run_loop_cases(dut, [
+        ("LOOP on the end of another loop", """
+            movi r0, 0
+            loop_imm 4, a
+            addi r0, 1
+        a:  loop_imm 3, b
+        b:  addi r0, 16
+        """, 1 + 3 * 16),
+        ("LOOP [2] on the end of another loop", """
+            movi r0, 0
+            loop_imm 4, a
+            addi r0, 1
+        a:  loop_imm 3, b [2]
+            addi r0, 16
+        b:  nop
+        """, 1 + 3 * 16),
+        ("LOOP_CANCEL on the end of an infinite loop", """
+            movi r0, 0
+            loop_inf a
+            addi r0, 1
+        a:  loop_cancel
+            addi r0, 16
+        """, 17),
+        ("LOOP that names itself as the loop end", """
+            movi r0, 0
+        a:  loop_imm 3, a
+            addi r0, 1
+        """, 1),
+    ])
+    assert not wrong, "LOOP on a loop end: " + "; ".join(wrong)
 
 
 @cocotb.test()
