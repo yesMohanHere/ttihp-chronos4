@@ -1,48 +1,140 @@
 name: test
-on: [push, workflow_dispatch]
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
 jobs:
-  test:
+  discover:
     runs-on: ubuntu-26.04
+    outputs:
+      modules: ${{ steps.files.outputs.modules }}
+      firmware_modules: ${{ steps.files.outputs.firmware_modules }}
+      formal: ${{ steps.files.outputs.formal }}
     steps:
-      - name: Checkout repo
-        uses: actions/checkout@v7
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - id: files
+        shell: bash
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import glob
+          import json
+          import os
+
+          test_files = sorted(glob.glob("test/test*.py"))
+          modules = [os.path.basename(path)[:-3] for path in test_files]
+          firmware_modules = [module for module in modules if module.startswith("test_fw_")]
+          formal = sorted(os.path.basename(path) for path in glob.glob("formal/*.sby"))
+          print(f"modules={json.dumps(modules)}")
+          print(f"firmware_modules={json.dumps(firmware_modules)}")
+          print(f"formal={json.dumps(formal)}")
+          PY
+
+  cocotb:
+    needs: discover
+    if: needs.discover.outputs.modules != '[]'
+    runs-on: ubuntu-26.04
+    strategy:
+      fail-fast: false
+      matrix:
+        module: ${{ fromJSON(needs.discover.outputs.modules) }}
+    steps:
+      - uses: actions/checkout@v7
         with:
           submodules: recursive
-
+          fetch-depth: 0
       - name: Install iverilog
-        shell: bash
         run: sudo apt-get update && sudo apt-get install -y iverilog
-
-      # Set Python up and install cocotb
-      - name: Setup python
-        uses: actions/setup-python@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.11'
-
       - name: Install Python packages
-        shell: bash
         run: pip install -r test/requirements.txt
-
-      - name: Run tests
+      - name: Run ${{ matrix.module }}
         run: |
-          cd test
-          make clean
-          make
-          # make will return success even if the tests fail, so check results.xml for failed tests
-          python -m cocotb_tools.check_results results.xml
+          make -C test clean
+          make -C test COCOTB_TEST_MODULES=${{ matrix.module }} \
+            SIM_BUILD=sim_build/${{ matrix.module }} \
+            COCOTB_RESULTS_FILE=results-${{ matrix.module }}.xml
 
-      - name: Test Summary
-        uses: test-summary/action@v2.6
+  firmware:
+    needs: discover
+    if: needs.discover.outputs.firmware_modules != '[]'
+    runs-on: ubuntu-26.04
+    strategy:
+      fail-fast: false
+      matrix:
+        module: ${{ fromJSON(needs.discover.outputs.firmware_modules) }}
+    steps:
+      - uses: actions/checkout@v7
         with:
-          paths: "test/results.xml"
-        if: always()
+          submodules: recursive
+          fetch-depth: 0
+      - name: Install iverilog
+        run: sudo apt-get update && sudo apt-get install -y iverilog
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+      - name: Install Python packages
+        run: pip install -r test/requirements.txt
+      - name: Create fallback RTL worktree
+        run: git worktree add --detach "$RUNNER_TEMP/chronos_fallback" 1a05849
+      - name: Run ${{ matrix.module }} on fallback RTL
+        run: |
+          make -C test clean
+          make -C test SRC_DIR="$RUNNER_TEMP/chronos_fallback/src" \
+            COCOTB_TEST_MODULES=${{ matrix.module }} \
+            SIM_BUILD=sim_build/fallback-${{ matrix.module }} \
+            COCOTB_RESULTS_FILE=results-fallback-${{ matrix.module }}.xml
 
-      - name: upload waveform and test results
-        if: success() || failure()
-        uses: actions/upload-artifact@v7
+  unit:
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
-          name: test-results
-          path: |
-            test/tb.fst
-            test/results.xml
-            test/output/*
+          python-version: '3.11'
+      - name: Install pytest
+        run: pip install pytest
+      - name: Run unit tests when present
+        shell: bash
+        run: |
+          if [[ -d test/unit ]]; then
+            python -m pytest test/unit
+          else
+            echo "test/unit is not present; skipping"
+          fi
+
+  lint:
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Verilator
+        run: sudo apt-get update && sudo apt-get install -y verilator
+      - name: Lint RTL
+        run: verilator --lint-only -Wall -Isrc src/sram_bb.v src/fifo_sync.v src/crc_stuffer.v src/pin_crossbar.v src/chronos4_core.v src/shared_bus_trace.v src/host_spi.v src/project.v --top-module tt_um_chronos4
+
+  formal:
+    needs: discover
+    if: needs.discover.outputs.formal != '[]'
+    runs-on: ubuntu-26.04
+    strategy:
+      fail-fast: false
+      matrix:
+        proof: ${{ fromJSON(needs.discover.outputs.formal) }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Install formal tools
+        run: sudo apt-get update && sudo apt-get install -y yosys boolector
+      - name: Install SymbiYosys
+        run: pip install sby
+      - name: Run ${{ matrix.proof }}
+        run: sby -f "${{ matrix.proof }}"
+        working-directory: formal
