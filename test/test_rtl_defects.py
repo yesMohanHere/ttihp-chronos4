@@ -557,7 +557,7 @@ async def fill_rx_fifos(dut):
     return host
 
 
-@cocotb.test(expect_fail=True)
+@cocotb.test()
 async def test_R4_rx_fifo_read_pops_one_word_of_one_fifo(dut):
     """Reading core 0's RX FIFO removes exactly one word per SPI frame, and none from core 1."""
     wrong = []
