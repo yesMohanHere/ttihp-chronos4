@@ -7,7 +7,7 @@
 //   - Mid-bit transition every 6 cycles (rising = 1, falling = 0)
 //   - Optional bit-boundary transition at t = +3 cycles (cleanly ignored!)
 //   - SFD match -> CRC-32 accumulation -> auto-push 32-bit words to RX FIFO -> EOP timeout!
-//   - Valid IEEE 802.3 frame produces exact CRC-32 magic residue 0x2144DF1C (with CRC_XOR=0)!
+//   - Valid IEEE 802.3 frame produces exact CRC-32 magic residue 0xDEBB20E3 (with CRC_XOR=0)!
 
 main_loop:
     crc_rst                         // Pre-reset IEEE 802.3 CRC-32 = 0xFFFFFFFF
@@ -35,7 +35,7 @@ rx_end:
 
 frame_end:
     loop_cancel                     // Stop infinite hardware loop
-    mov_crc r0                      // Read CRC-32 residue (0x2144DF1C = VALID FRAME!)
+    mov_crc r0                      // Read CRC-32 residue (0xDEBB20E3 = VALID FRAME!)
     push r0                         // Push residue to RX FIFO as trailer
     ev_set 0x02                     // Signal Core 2 / Host that Ethernet frame arrived
     jmp main_loop
