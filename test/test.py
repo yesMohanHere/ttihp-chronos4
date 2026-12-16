@@ -673,6 +673,14 @@ async def test_09_multicore_bridge_and_logic_analyzer(dut):
     await host.set_run(0x03)  # Start Core 0 & Core 1 simultaneously!
     await ClockCycles(dut.clk, 15)
 
+    # Record the bridge output: uo_out[1], driven by Core 0 from its mailbox
+    bridge_pin = []
+    async def record_bridge_pin():
+        while True:
+            await RisingEdge(dut.clk)
+            bridge_pin.append((int(dut.uo_out.value) >> 1) & 1)
+    record_task = cocotb.start_soon(record_bridge_pin())
+
     # Send 2 UART bytes (0x42, 0xA5) externally into Core 1's UART RX pin (uio_in[0])
     bit_cycles = 30
     async def send_ext_uart(byte_val):
@@ -689,6 +697,20 @@ async def test_09_multicore_bridge_and_logic_analyzer(dut):
 
     # Wait for trace capture to complete (512 samples = 512 cycles) + UART TX to finish
     await ClockCycles(dut.clk, 900)
+    record_task.cancel()
+
+    # 0. Decode the bridge output as 8N1 UART: every byte went through the mailbox exactly once
+    bridged = []
+    t = 1
+    while t + 10 * bit_cycles <= len(bridge_pin):
+        if bridge_pin[t - 1] == 1 and bridge_pin[t] == 0:
+            frame = [bridge_pin[t + bit_cycles // 2 + i * bit_cycles] for i in range(10)]
+            assert (frame[0], frame[9]) == (0, 1), f"Bridge UART framing error at cycle {t}: {frame}"
+            bridged.append(sum(b << i for i, b in enumerate(frame[1:9])))
+            t += 9 * bit_cycles + bit_cycles // 2
+        else:
+            t += 1
+    assert bridged == [0x42, 0xA5], f"Bridge UART output mismatch: {[hex(x) for x in bridged]}"
 
     # 1. Verify Core 2 logged both received bytes into Shared SRAM [0x000, 0x001]
     logged = await host.read_bus(0x000, 2)

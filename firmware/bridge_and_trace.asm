@@ -30,7 +30,10 @@ bit_end:
     trig_trace 0xA5
 
 fwd_tx0:
-    // Forward byte directly into Core 0's TX FIFO mailbox (0x200) -> autonomous bridge
+    // Forward byte directly into Core 0's TX FIFO mailbox (0x200) -> autonomous bridge.
+    // The mailbox holds 4 words. If it is full, this STW stalls until Core 0 has taken a word, so
+    // no forwarded byte is lost. Core 1 does not watch the RX pin while it stalls, so Core 0 must
+    // keep sending at the RX baud rate or faster.
     mov32 r3, GADDR_TX_FIFO0
     stw r1, r3, 0
     jmp main_loop

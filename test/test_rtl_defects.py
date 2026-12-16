@@ -715,7 +715,7 @@ async def mailbox_transfer(dut, host, sender: int, n: int) -> list:
     return wrong
 
 
-@cocotb.test(expect_fail=True)
+@cocotb.test()
 async def test_R5_write_to_full_mailbox_stalls_sender(dut):
     """Writing to a full mailbox stalls the sender until there is room. No word is lost."""
     host = await reset_dut(dut)

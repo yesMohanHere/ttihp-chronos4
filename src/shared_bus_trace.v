@@ -6,6 +6,16 @@
 //   0 (Highest): Hardware Trace Capture Engine (1-cycle write to Shared SRAM)
 //   1          : Host SPI Bus Master
 //   2..5       : Cores 0..3 (Rotating Round-Robin for starvation-free fairness!)
+//
+// Mailboxes (a core writes GADDR_TX_FIFOn, the TX FIFO of core n):
+//   - A core that writes to a full mailbox stalls until there is room. No word is lost. The
+//     stalled write is not a bus request, so the receiver can still use the bus and drain the
+//     mailbox. A host reset of the stalled core recovers it.
+//   - These cases stall forever and are firmware errors: two cores that each write to the other's
+//     full mailbox, a core that writes to its own full mailbox, and a receiver that is halted or
+//     never reads.
+//   - The host is never stalled: a host write to a full mailbox is dropped. The host has to check
+//     the level in GADDR_FIFO_STAT first.
 
 `default_nettype none
 
@@ -79,6 +89,9 @@ module shared_bus_trace (
     input  wire [31:0] shram_dout
 );
 
+    // GADDR_TX_FIFO0..3 without the two bits that select the core
+    localparam [7:0] MBOX_PAGE = 8'h80;
+
     // ========================================================================
     // Global Cycle Counter & Hardware Trace Engine State
     // ========================================================================
@@ -105,16 +118,31 @@ module shared_bus_trace (
     // ========================================================================
     reg [1:0] rr_ptr;
 
-    wire [3:0] c_req_rot = (rr_ptr == 2'd0) ? c_req :
-                           (rr_ptr == 2'd1) ? {c_req[0], c_req[3:1]} :
-                           (rr_ptr == 2'd2) ? {c_req[1:0], c_req[3:2]} :
-                                              {c_req[2:0], c_req[3]};
+    // A write to a full mailbox does not take part in arbitration (see the header). This uses the
+    // registered full flags only. Looking at a pop in the same cycle would close a combinational
+    // loop: grant -> ex_fire -> pop -> grant.
+    wire [3:0] mbox_full = {fifo_status_all[31], fifo_status_all[23],
+                            fifo_status_all[15], fifo_status_all[7]};
+    wire [3:0] c_elig;
+    genvar g;
+    generate
+        for (g = 0; g < 4; g = g + 1) begin : g_elig
+            wire [9:0] addr    = c_addr_flat[10*g +: 10];
+            wire       to_mbox = c_we[g] && (addr[9:2] == MBOX_PAGE);
+            assign c_elig[g]   = c_req[g] && !(to_mbox && mbox_full[addr[1:0]]);
+        end
+    endgenerate
+
+    wire [3:0] c_req_rot = (rr_ptr == 2'd0) ? c_elig :
+                           (rr_ptr == 2'd1) ? {c_elig[0], c_elig[3:1]} :
+                           (rr_ptr == 2'd2) ? {c_elig[1:0], c_elig[3:2]} :
+                                              {c_elig[2:0], c_elig[3]};
     wire _unused_rot = c_req_rot[3];
 
     reg [1:0] rr_pick_off;
     reg       any_core_req;
     always @(*) begin
-        any_core_req = |c_req;
+        any_core_req = |c_elig;
         if (c_req_rot[0])      rr_pick_off = 2'd0;
         else if (c_req_rot[1]) rr_pick_off = 2'd1;
         else if (c_req_rot[2]) rr_pick_off = 2'd2;
@@ -333,9 +361,25 @@ module shared_bus_trace (
         if (c_gnt[3]) assert(c_req[3]);
     end
 
-    // 3. Work-conserving: If any master requests, SOME master must be granted!
+    // 3. Work-conserving: If any master has an eligible request, SOME master must be granted!
+    //    Only a core that writes to a full mailbox is not eligible. This is written out from the
+    //    addresses, independently of c_elig.
+    reg [3:0] f_elig;
+    integer f_i;
     always @(*) begin
-        if (trace_capture_now || host_req || (|c_req)) begin
+        for (f_i = 0; f_i < 4; f_i = f_i + 1) begin
+            f_elig[f_i] = c_req[f_i];
+            if (c_we[f_i]) begin
+                case (c_addr_flat[10*f_i +: 10])
+                    `GADDR_TX_FIFO0: if (fifo_status_all[7])  f_elig[f_i] = 1'b0;
+                    `GADDR_TX_FIFO1: if (fifo_status_all[15]) f_elig[f_i] = 1'b0;
+                    `GADDR_TX_FIFO2: if (fifo_status_all[23]) f_elig[f_i] = 1'b0;
+                    `GADDR_TX_FIFO3: if (fifo_status_all[31]) f_elig[f_i] = 1'b0;
+                    default: ;
+                endcase
+            end
+        end
+        if (trace_capture_now || host_req || (|f_elig)) begin
             assert(|f_grants);
         end
     end
@@ -343,6 +387,16 @@ module shared_bus_trace (
     // 4. SRAM never asserts WEN and REN simultaneously
     always @(*) begin
         assert(!(shram_wen && shram_ren));
+    end
+
+    // 5. A core never pushes into a full mailbox (the host may; its word is dropped)
+    always @(*) begin
+        if (|c_gnt) begin
+            if (core_tx_push[0]) assert(!fifo_status_all[7]);
+            if (core_tx_push[1]) assert(!fifo_status_all[15]);
+            if (core_tx_push[2]) assert(!fifo_status_all[23]);
+            if (core_tx_push[3]) assert(!fifo_status_all[31]);
+        end
     end
 `endif
 

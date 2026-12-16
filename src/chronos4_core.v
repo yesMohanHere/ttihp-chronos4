@@ -329,6 +329,7 @@ module chronos4_core #(
     // Note: For reads, when bus_gnt arrives on cycle T, we enter bus_wait_rvalid=1
     // (still holding IF), and on cycle T+1 when bus_rvalid arrives, bus_stall=0
     // so EX finishes and captures bus_rdata!
+    // A write to a full mailbox gets no grant until there is room, so the core stalls here.
 
     wire ex_can_start = running && ir_valid && (delay_cnt == 12'd0) && !bus_wait_rvalid;
     wire ex_stall     = wait_stall || fifo_stall || bus_stall;
