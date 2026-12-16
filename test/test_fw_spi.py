@@ -46,19 +46,18 @@ async def _reset(dut):
 async def _prepare(host, mode, payload):
     """Firmware interface. A firmware fix may change this function, not the assertions.
 
-    The mode and the length are offered as assembly constants, which the assembler
-    ignores if the source does not use them. All bytes (one per word, bits [31:24])
-    are in the TX FIFO before the core starts, so "FIFO empty" also marks the end.
+    Each TX word is {byte[31:24], 21'b0, mode[2:1], more[0]}; "more" keeps CS low. All
+    words are in the TX FIFO before the core starts, so "FIFO empty" also marks the end.
     """
     source = (ROOT / "firmware/spi_master.asm").read_text()
-    await host.write_imem(0, 0, assemble(source, {
-        "SPI_MODE": mode, "SPI_CPOL": mode >> 1, "SPI_CPHA": mode & 1,
-        "SPI_LEN": len(payload)}))
+    await host.write_imem(0, 0, assemble(source))
     await host.write_csr(0, CSR_MAP["PIN_CFG"], pack_pin_cfg(
         in_base=0, out_base=8, side_base=9, side_width=2))
     await host.write_csr(0, CSR_MAP["OUT_MASK"], (1 << 8) | (1 << 9) | (1 << 10))
     await host.write_bus(GADDR_SYNC_EN, [0xFFFE])  # MISO bypasses its synchronizer
-    await host.push_tx_fifo(0, [byte << 24 for byte in payload])
+    more = [1] * (len(payload) - 1) + [0]
+    await host.push_tx_fifo(0, [
+        byte << 24 | mode << 1 | flag for byte, flag in zip(payload, more)])
 
 
 async def _read_received(host):
@@ -135,21 +134,21 @@ async def test_spi_single_byte_control(dut):
     await _check_transfer(dut, 0, COMMAND[:1], REPLY[:1])
 
 
-@cocotb.test(expect_fail=True)
+@cocotb.test()
 async def test_F5_spi_keeps_cs_asserted_across_bytes(dut):
     await _check_transfer(dut, 0, COMMAND, REPLY)
 
 
-@cocotb.test(expect_fail=True)
+@cocotb.test()
 async def test_F5_spi_mode_1(dut):
     await _check_transfer(dut, 1, COMMAND, REPLY)
 
 
-@cocotb.test(expect_fail=True)
+@cocotb.test()
 async def test_F5_spi_mode_2(dut):
     await _check_transfer(dut, 2, COMMAND, REPLY)
 
 
-@cocotb.test(expect_fail=True)
+@cocotb.test()
 async def test_F5_spi_mode_3(dut):
     await _check_transfer(dut, 3, COMMAND, REPLY)
