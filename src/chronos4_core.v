@@ -581,29 +581,46 @@ module chronos4_core #(
     // ========================================================================
     // CSR Read Mux (Shared between Host SPI and Core CSRR)
     // ========================================================================
+    // Every readable register is a function argument (through csr_view). A function that reads
+    // module registers directly is not re-evaluated in simulation when only the register changes.
+    wire [32*12-1:0] csr_view;
+    assign csr_view[32*`CSR_PIN_CFG     +: 32] = {3'b0, csr_pin_cfg};
+    assign csr_view[32*`CSR_OUT_MASK    +: 32] = {17'b0, core_out_mask};
+    assign csr_view[32*`CSR_OE_MASK     +: 32] = {24'b0, core_oe_mask};
+    assign csr_view[32*`CSR_PHASE_INC   +: 32] = {16'b0, csr_phase_inc};
+    assign csr_view[32*`CSR_WAIT_TMO    +: 32] = {20'b0, csr_wait_tmo};
+    assign csr_view[32*`CSR_CRC_POLY    +: 32] = csr_crc_poly;
+    assign csr_view[32*`CSR_CRC_INIT    +: 32] = {32{csr_crc_init_ones}};
+    assign csr_view[32*`CSR_CRC_XOR     +: 32] = {32{csr_crc_xor_ones}};
+    assign csr_view[32*`CSR_CRC_CFG     +: 32] = {20'b0, csr_crc_cfg};
+    assign csr_view[32*`CSR_CRC_VAL     +: 32] = crc_reg;
+    assign csr_view[32*`CSR_SHIFTER_CNT +: 32] = {20'b0, isr_cnt, osr_cnt};
+    assign csr_view[32*`CSR_PC_CUR      +: 32] = {24'b0, fetch_pc};
+
     function [31:0] read_csr;
-        input [3:0] idx;
+        input [3:0]         idx;
+        input [32*12-1:0]   view;
         begin
             case (idx)
-                `CSR_PIN_CFG:     read_csr = {3'b0, csr_pin_cfg};
-                `CSR_OUT_MASK:    read_csr = {17'b0, core_out_mask};
-                `CSR_OE_MASK:     read_csr = {24'b0, core_oe_mask};
-                `CSR_PHASE_INC:   read_csr = {16'b0, csr_phase_inc};
-                `CSR_WAIT_TMO:    read_csr = {20'b0, csr_wait_tmo};
-                `CSR_CRC_POLY:    read_csr = csr_crc_poly;
-                `CSR_CRC_INIT:    read_csr = {32{csr_crc_init_ones}};
-                `CSR_CRC_XOR:     read_csr = {32{csr_crc_xor_ones}};
-                `CSR_CRC_CFG:     read_csr = {20'b0, csr_crc_cfg};
-                `CSR_CRC_VAL:     read_csr = crc_reg;
-                `CSR_SHIFTER_CNT: read_csr = {20'b0, isr_cnt, osr_cnt};
-                `CSR_PC_CUR:      read_csr = {24'b0, fetch_pc};
+                `CSR_PIN_CFG:     read_csr = view[32*`CSR_PIN_CFG     +: 32];
+                `CSR_OUT_MASK:    read_csr = view[32*`CSR_OUT_MASK    +: 32];
+                `CSR_OE_MASK:     read_csr = view[32*`CSR_OE_MASK     +: 32];
+                `CSR_PHASE_INC:   read_csr = view[32*`CSR_PHASE_INC   +: 32];
+                `CSR_WAIT_TMO:    read_csr = view[32*`CSR_WAIT_TMO    +: 32];
+                `CSR_CRC_POLY:    read_csr = view[32*`CSR_CRC_POLY    +: 32];
+                `CSR_CRC_INIT:    read_csr = view[32*`CSR_CRC_INIT    +: 32];
+                `CSR_CRC_XOR:     read_csr = view[32*`CSR_CRC_XOR     +: 32];
+                `CSR_CRC_CFG:     read_csr = view[32*`CSR_CRC_CFG     +: 32];
+                `CSR_CRC_VAL:     read_csr = view[32*`CSR_CRC_VAL     +: 32];
+                `CSR_SHIFTER_CNT: read_csr = view[32*`CSR_SHIFTER_CNT +: 32];
+                `CSR_PC_CUR:      read_csr = view[32*`CSR_PC_CUR      +: 32];
                 default:          read_csr = 32'h0;
             endcase
         end
     endfunction
 
     always @(*) begin
-        hcsr_rdata = read_csr(hcsr_addr);
+        hcsr_rdata = read_csr(hcsr_addr, csr_view);
     end
 
     // Helper for IN_BUS mask
@@ -741,7 +758,7 @@ module chronos4_core #(
     // Unified Single-Port Register File Writeback (eliminates 4x mux duplication)
     // ========================================================================
     wire [31:0] bit_1hot = 32'h0000_0001 << imm8[4:0];
-    wire [31:0] csr_core_rdata = read_csr(imm8[3:0]);
+    wire [31:0] csr_core_rdata = read_csr(imm8[3:0], csr_view);
 
     reg        wb_en;
     reg  [1:0] wb_idx;

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Directed tests for the confirmed RTL defects R1-R5, R7, R8 and S2 (R6 is in test_rtl_trace.py).
+"""Directed tests for the confirmed RTL defects R1-R5, R7, R8, S1 and S2 (R6 is in test_rtl_trace.py).
 
 Every defect has
   * one asserting test, `test_R<n>_...`, that states the REQUIRED behaviour and is marked
@@ -897,3 +897,56 @@ async def test_R8_bypass_selects_one_flop(dut):
     # One edge for WAIT_HIGH and one for OUT_PIN, after the flops in front of the core.
     got = {n: await pin_response(dut, en) for n, en in ((2, 0xFFFF), (1, 0xFFFE))}
     assert got == {2: 4, 1: 3}, f"R8 clock edges from pin to pin, by number of flops: {got}"
+
+
+# ============================================================================
+# S1: CSR reads
+# ============================================================================
+# Values that fit the register. CRC_INIT and CRC_XOR are stored as 1 bit and read back as 32.
+CSR_PATTERNS = {
+    "PIN_CFG": (0x15555555, 0x0AAAAAAA), "OUT_MASK": (0x5555, 0x2AAA), "OE_MASK": (0x55, 0xAA),
+    "PHASE_INC": (0x1234, 0xEDCB), "WAIT_TMO": (0x555, 0xAAA),
+    "CRC_POLY": (0x01234567, 0x89ABCDEF), "CRC_INIT": (0, 0xFFFFFFFF), "CRC_XOR": (0, 0xFFFFFFFF),
+    "CRC_CFG": (0x555, 0xAAA), "CRC_VAL": (0x76543210, 0xFEDCBA98), "SHIFTER_CNT": (0x555, 0xAAA),
+    "PC_CUR": (0x04, 0xA5),
+}
+
+
+@cocotb.test()
+async def test_S1_csr_read_returns_the_current_value(dut):
+    """Reading a CSR right after writing the same CSR returns the new value, for host and core."""
+    host = await reset_dut(dut)
+    wrong = []
+    for name, values in CSR_PATTERNS.items():
+        for value in values:
+            await host.write_csr(0, CSR_MAP[name], value)
+            got = await host.read_csr(0, CSR_MAP[name])
+            if got != value:
+                wrong.append(f"host {name}: wrote {value:#x}, read {got:#x}")
+
+    # CSRW and CSRR of one register follow each other, so the CSR index does not change.
+    for name in ("PHASE_INC", "CRC_POLY", "SHIFTER_CNT"):
+        for value in CSR_PATTERNS[name]:
+            await load(host, 0, f"mov32 r0, {value}\n csrw {name}, r0\n csrr r1, {name}\n"
+                                f"mov32 r3, {RESULT}\n stw r1, r3, 0\n halt")
+            await host.write_bus(RESULT, [SENTINEL])
+            await host.set_run(1)
+            await ClockCycles(dut.clk, 40)
+            require(await halted(host, 0), f"core did not halt after CSRR {name}")
+            got = (await host.read_bus(RESULT, 1))[0]
+            if got != value:
+                wrong.append(f"core {name}: wrote {value:#x}, read {got:#x}")
+    assert not wrong, "S1 CSR read returns a stale value: " + "; ".join(wrong)
+
+
+@cocotb.test()
+async def test_S1_control_other_csr_read_in_between(dut):
+    """The same host accesses with a read of another CSR in between."""
+    host = await reset_dut(dut)
+    names = list(CSR_PATTERNS)
+    for i, (name, values) in enumerate(CSR_PATTERNS.items()):
+        for value in values:
+            await host.write_csr(0, CSR_MAP[name], value)
+            await host.read_csr(0, CSR_MAP[names[i - 1]])
+            got = await host.read_csr(0, CSR_MAP[name])
+            assert got == value, f"control, host {name}: wrote {value:#x}, read {got:#x}"
