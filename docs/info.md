@@ -8,7 +8,7 @@
 - **Fractional 16-bit NCO and edge waits with timeout** for baud rates and clock recovery.
 - **2 KB shared SRAM and FIFO mailboxes** between the cores and the host.
 - **Pin crossbar:** either core can own any of the 20 protocol pins (5 inputs, 7 outputs, 8 bidirectional).
-- **Triggered logic analyzer** that records the input pins, output pins and event flags to the shared SRAM, up to 512 samples. While it records continuously, cores that use the shared SRAM have to wait.
+- **Triggered logic analyzer** that records `ui_in`, `uio_in`, `uo_out` and the event flags to the shared SRAM, up to 512 samples. It does not record `uio_out` or `uio_oe`. While it records continuously, cores that use the shared SRAM have to wait.
 
 **Clock.** Static timing analysis of the current layout gives 35.4 MHz at the slow corner, 56.8 MHz at the typical corner and 87.2 MHz at the fast corner. The supplied protocol tests are simulated at 60 MHz, which is above the typical-corner result. At another clock, the NCO step and the delays in the firmware must be adjusted.
 
