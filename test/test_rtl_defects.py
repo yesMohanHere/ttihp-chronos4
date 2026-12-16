@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Directed tests for the confirmed RTL defects R1-R5, R7 and S2 (R6 is in test_rtl_trace.py).
+"""Directed tests for the confirmed RTL defects R1-R5, R7, R8 and S2 (R6 is in test_rtl_trace.py).
 
 Every defect has
   * one asserting test, `test_R<n>_...`, that states the REQUIRED behaviour and is marked
@@ -27,7 +27,7 @@ from cocotb.triggers import ClockCycles, FallingEdge
 from test import reset_dut
 from chronos_asm import CSR_MAP, OP_SHMEM, OP_SYS, assemble, pack_pin_cfg
 from chronos_host import (
-    GADDR_EVENTS, GADDR_FIFO_STAT, GADDR_RX_FIFO0, GADDR_TX_FIFO0,
+    GADDR_EVENTS, GADDR_FIFO_STAT, GADDR_RX_FIFO0, GADDR_SYNC_EN, GADDR_TX_FIFO0,
 )
 
 SENTINEL = 0xDEAD0000   # Written to result cells first: shared SRAM survives a reset.
@@ -868,3 +868,32 @@ async def test_R7_control_nop_in_same_program(dut):
     for flags in (0, 1):
         diffs = await check_no_op(dut, host, OP_SYS, 0x0, flags)
         assert not diffs, f"control, Z=C={flags}: " + ", ".join(diffs)
+
+
+# ============================================================================
+# R8: the synchronizer bypass
+# ============================================================================
+async def pin_response(dut, sync_en: int) -> int:
+    """Clock edges from a change on uio_in[0] until core 0 answers on uo_out[1]."""
+    host = await reset_dut(dut)
+    await load(host, 0, "wait_high 0\n out_pin 0, 1\n halt")
+    await host.write_csr(0, CSR_MAP["PIN_CFG"], pack_pin_cfg(in_base=0, out_base=8))
+    await host.write_csr(0, CSR_MAP["OUT_MASK"], 1 << 8)
+    await host.write_bus(GADDR_SYNC_EN, [sync_en])
+    await host.set_run(1)
+    await ClockCycles(dut.clk, 20)
+    await FallingEdge(dut.clk)
+    dut.uio_in.value = 1
+    for edges in range(1, 20):
+        await FallingEdge(dut.clk)
+        if (int(dut.uo_out.value) >> 1) & 1:
+            return edges
+    raise HarnessError(f"no answer to the pin change with sync_en={sync_en:#x}")
+
+
+@cocotb.test()
+async def test_R8_bypass_selects_one_flop(dut):
+    """Clearing a sync_en bit saves one of the two synchronizer flops, not both."""
+    # One edge for WAIT_HIGH and one for OUT_PIN, after the flops in front of the core.
+    got = {n: await pin_response(dut, en) for n, en in ((2, 0xFFFF), (1, 0xFFFE))}
+    assert got == {2: 4, 1: 3}, f"R8 clock edges from pin to pin, by number of flops: {got}"
