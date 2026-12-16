@@ -19,12 +19,96 @@ Syntax examples:
   shout_lsb r0, 0 side(1) aux(tx) [4]
   bit_end:
   shin_edge r1, 0, auto aux(rx) [2]
+
+Cycle model
+-----------
+Time is counted between the cycles in which instructions *fire*. An instruction
+fires once, after any stall, and that is when its pin changes take effect.
+  - An instruction that falls through:  1 + DELAY cycles to the next one.
+  - ADD_DELAY Rs:                       1 + (Rs + DELAY) mod 4096.
+  - A taken branch:                     2 cycles; its DELAY is ignored.
+  - LDW / LDW_POST / LDB:               fires 1 cycle later than the others
+                                        (read latency), then 1 + DELAY.
+  - Hardware loop wrap:                 0 extra cycles.
+Because a taken branch ignores DELAY, a DELAY on JMP, CALL or RET is an error.
+On a conditional branch it counts on the not-taken path only, and the assembler
+warns. CALL as the last instruction of a hardware loop is an error as well: it
+would return past the loop.
+
+Timing contracts
+----------------
+  .bit N            The next instruction starts an interval of exactly N cycles.
+  .bit N if_ready   The same, assuming that nothing in the interval stalls.
+  .endbit           The next instruction ends an interval and starts none.
+
+`.bit` and `.endbit` both mark a *boundary*. From every `.bit N`, each control
+path has to fire its next boundary exactly N cycles later. The directives add no
+instruction words. Example, 6 cycles per bit:
+
+      loop_8 bit_end
+      .bit 6
+      shout_lsb r0, 0 [2]
+  bit_end:
+      nop [2]
+      .endbit
+      out_pin 0, 1
+
+The assembler explores every path that execution from PC 0 can reach: both sides
+of each branch, wrap and exit of each hardware loop, calls up to 2 deep. Only a
+branch or loop whose outcome follows from constants in the program (MOVI, ADDI,
+DJNZ, LOOP_IMM, ...) is narrowed down. Each contract gets one verdict:
+  PROVEN       Every path takes exactly N cycles, whatever happens outside.
+  CONDITIONAL  Only with `if_ready`: every path takes exactly N cycles provided
+               the listed instructions do not stall. The assembler cannot check
+               that, so it never calls such a contract proven.
+  VIOLATED     Some path has a different length, or reaches no boundary.
+  UNPROVEN     The length of some path cannot be known here.
+The last two make assemble() raise ContractError, with the offending path.
+
+Waits that depend on the outside world have no static length:
+  - PULL, PUSH, SHOUT_*_AUTO, SHIN_*_AUTO (FIFO), SHMEM (bus grant), WAIT_LOW,
+    WAIT_HIGH, WAIT_EV_* (level): UNPROVEN inside an interval, unless `if_ready`
+    states the assumption that they are ready at once.
+  - WAIT_RISE, WAIT_FALL, WAIT_ANY, WAIT_TICK: always UNPROVEN, since waiting is
+    their purpose. NCO-paced code (UART) therefore has no cycle contract.
+    `_TMO` changes nothing here: the limit is a CSR that the host can write.
+  - The stall of the instruction that *opens* an interval does not count, because
+    the interval starts when it fires. So `.bit N` on a WAIT measures from the
+    awaited event. The stall of the instruction that closes it does count.
+
+A contract says nothing about data, about which pin changes, or about code that
+execution from PC 0 does not reach (a contract there is an error). It assumes
+that the host keeps the core running and does not move its PC, and that loops
+behave as specified: the count changes only when the loop-end instruction
+completes without a taken branch. The first chip (1a05849) deviates from that in
+some loop shapes. Use fallback mode for it.
+
+Fallback mode
+-------------
+assemble(src, fallback=True) or --fallback rejects code that 1a05849 would run
+differently. That chip decides a wrap when it *fetches* the loop-end address E,
+which happens as the instruction before E-1 completes:
+  R1  A taken branch to E, with the loop armed, leaves the loop.
+  R2  A taken branch at E-1 or E uses up a count without completing the loop end.
+      Reported if E can run again in that loop; LOOP_INF has no count to lose.
+      LOOP or LOOP_CANCEL at E-1 or E of a loop that is still armed comes too
+      late for the same reason: the old loop wraps once more.
+  R3  A DELAY on LOOP runs a one-instruction body only once.
+  STALE_INF  After LOOP_INF, a later counted LOOP with a body of one or two
+      instructions and no DELAY never ends, because it does not clear the
+      "infinite" flag. LOOP_CANCEL does not clear it either; a counted LOOP with
+      a DELAY or a longer body does. Fallback mode assumes that the core was
+      reset before the program started, which clears it too.
 """
 
 from __future__ import annotations
+import argparse
+import heapq
 import re
 import sys
-from typing import Dict, List, Tuple
+import warnings
+from dataclasses import dataclass, field
+from typing import Dict, List, NamedTuple, Optional, Set, Tuple
 
 # Major opcodes
 OP_SYS   = 0x0
@@ -172,8 +256,80 @@ def _extract_vliw_suffixes(text: str, symbols: Dict[str, int]) -> Tuple[str, int
     return text, se, sidev, aux, delay
 
 
-def assemble(source: str, extra_consts: Dict[str, int] | None = None) -> List[int]:
-    """Assemble CHRONOS-4 assembly source into a list of 32-bit instruction words."""
+class AsmWarning(UserWarning):
+    """The program assembles, but probably does not do what it seems to say."""
+
+
+class ContractError(SyntaxError):
+    """A timing contract is violated or cannot be proven."""
+
+
+class FallbackError(SyntaxError):
+    """The program would run differently on the first chip (1a05849)."""
+
+
+@dataclass
+class Contract:
+    """One `.bit` directive and, after analysis, its verdict."""
+    pc: int
+    lineno: int
+    cycles: int
+    if_ready: bool
+    verdict: str = ""           # PROVEN, CONDITIONAL, VIOLATED or UNPROVEN
+    assumes: List[str] = field(default_factory=list)   # what must not stall
+    problems: List[str] = field(default_factory=list)  # one per offending path end
+
+    def __str__(self) -> str:
+        head = f"Line {self.lineno} (PC={self.pc}): .bit {self.cycles} {self.verdict}"
+        if self.verdict == "CONDITIONAL":
+            return head + "; holds only if these do not stall:" + "".join(
+                f"\n    {a}" for a in self.assumes)
+        return head + "".join(f"\n  {p}" for p in self.problems)
+
+
+@dataclass
+class Program:
+    """Assembled words plus everything the checks found. See build()."""
+    words: List[int]
+    text: Dict[int, Tuple[int, str]]          # pc -> (line number, statement)
+    warnings: List[str] = field(default_factory=list)
+    contracts: List[Contract] = field(default_factory=list)
+    fallback_problems: List[str] = field(default_factory=list)
+
+    def where(self, pc: int) -> str:
+        lineno, stmt = self.text.get(pc, (0, "nop (gap left by .org)"))
+        return f"Line {lineno} (PC={pc}): '{stmt}'"
+
+    def check(self) -> None:
+        """Raise if a contract failed or fallback mode found a problem."""
+        if self.fallback_problems:
+            raise FallbackError("\n".join(self.fallback_problems))
+        failed = [str(c) for c in self.contracts if c.problems]
+        if failed:
+            raise ContractError("\n".join(failed))
+
+
+def assemble(source: str, extra_consts: Dict[str, int] | None = None, *,
+             fallback: bool = False, permissive: bool = False) -> List[int]:
+    """Assemble CHRONOS-4 assembly source into a list of 32-bit instruction words.
+
+    Raises SyntaxError for bad code, ContractError for a failed timing contract
+    and, with fallback=True, FallbackError for code that chip 1a05849 runs
+    differently. Other remarks are issued as AsmWarning.
+
+    permissive=True is for tests that exercise the hardware's own behaviour: a
+    DELAY on JMP/CALL/RET and a CALL at a loop end only warn.
+    """
+    prog = build(source, extra_consts, fallback=fallback, permissive=permissive)
+    for msg in prog.warnings:
+        warnings.warn(msg, AsmWarning, stacklevel=2)
+    prog.check()
+    return prog.words
+
+
+def build(source: str, extra_consts: Dict[str, int] | None = None, *,
+          fallback: bool = False, permissive: bool = False) -> Program:
+    """Like assemble(), but return contract and fallback findings instead of raising."""
     symbols: Dict[str, int] = dict(CONST_DEFAULTS)
     if extra_consts:
         for k, v in extra_consts.items():
@@ -181,6 +337,9 @@ def assemble(source: str, extra_consts: Dict[str, int] | None = None) -> List[in
 
     # Pass 1: collect constants, labels, and raw instruction lines with PCs
     items: List[Tuple[int, int, str]] = []  # (pc, lineno, stmt)
+    contracts: Dict[int, Contract] = {}     # .bit, by the PC it applies to
+    boundaries: Set[int] = set()            # PCs marked by .bit or .endbit
+    pending = 0                             # line of a directive awaiting its instruction
     pc = 0
 
     for lineno, raw in enumerate(source.splitlines(), start=1):
@@ -197,6 +356,9 @@ def assemble(source: str, extra_consts: Dict[str, int] | None = None) -> List[in
             symbols[name.upper()] = val
             continue
         if low.startswith(".org "):
+            if pending:
+                raise SyntaxError(f"Line {pending}: .org between a timing directive "
+                                  f"and its instruction")
             pc = _parse_val(line.split(None, 1)[1], symbols)
             continue
 
@@ -210,6 +372,20 @@ def assemble(source: str, extra_consts: Dict[str, int] | None = None) -> List[in
             line = rest.strip()
         if not line:
             continue
+
+        # Timing contracts apply to the next instruction and emit nothing
+        if line.split()[0].lower() in (".bit", ".endbit"):
+            if pending:
+                raise SyntaxError(f"Line {lineno}: '{line}' -> the directive on line "
+                                  f"{pending} already applies to the next instruction")
+            if line.split()[0].lower() == ".bit":
+                contracts[pc] = _parse_bit(line, pc, lineno, symbols)
+            elif len(line.split()) > 1:
+                raise SyntaxError(f"Line {lineno}: '{line}' -> .endbit takes no argument")
+            boundaries.add(pc)
+            pending = lineno
+            continue
+        pending = 0
 
         # Pseudo-instruction expansion: MOV32 RD, val32 -> 1..4 instructions
         toks = line.split(None, 1)
@@ -234,6 +410,9 @@ def assemble(source: str, extra_consts: Dict[str, int] | None = None) -> List[in
         items.append((pc, lineno, line))
         pc += 1
 
+    if pending:
+        raise SyntaxError(f"Line {pending}: timing directive without a following instruction")
+
     # Allocate output image
     max_pc = max((it[0] for it in items), default=-1)
     words = [encode(OP_SYS, 0)] * (max_pc + 1)
@@ -252,7 +431,27 @@ def assemble(source: str, extra_consts: Dict[str, int] | None = None) -> List[in
         except Exception as exc:
             raise SyntaxError(f"Line {lineno} (PC={cur_pc}): '{stmt}' -> {exc}") from exc
 
-    return words
+    prog = Program(words, {it[0]: (it[1], it[2]) for it in items},
+                   contracts=[contracts[k] for k in sorted(contracts)])
+    _check_branch_delays(prog, permissive)
+    _check_call_at_loop_end(prog, permissive)
+    if contracts or fallback:
+        _analyse(prog, boundaries, fallback)
+    return prog
+
+
+def _parse_bit(line: str, pc: int, lineno: int, symbols: Dict[str, int]) -> Contract:
+    args = line.split()[1:]
+    try:
+        if_ready = len(args) == 2 and args[1].lower() == "if_ready"
+        if len(args) != 1 and not if_ready:
+            raise ValueError("expected '.bit N' or '.bit N if_ready'")
+        cycles = _parse_val(args[0], symbols)
+        if not 1 <= cycles <= 65535:
+            raise ValueError("N must be 1..65535")
+    except ValueError as exc:
+        raise SyntaxError(f"Line {lineno}: '{line}' -> {exc}") from exc
+    return Contract(pc, lineno, cycles, if_ready)
 
 
 def _assemble_one(mnem: str, args: List[str], sym: Dict[str, int],
@@ -463,17 +662,480 @@ def pack_crc_cfg(lsb_first=1, width=32, stuff_lim=0, stuff_mode=0) -> int:
     )
 
 
-if __name__ == "__main__":
-    if len(sys.argv) < 2:
-        print("Usage: chronos_asm.py <file.asm> [-o out.hex]")
-        sys.exit(1)
-    src = open(sys.argv[1]).read()
-    words = assemble(src)
-    if len(sys.argv) >= 4 and sys.argv[2] == "-o":
-        with open(sys.argv[3], "w") as f:
-            for w in words:
-                f.write(f"{w:08X}\n")
-        print(f"Assembled {len(words)} instructions -> {sys.argv[3]}")
+# ============================================================================
+# Static timing analysis (see "Cycle model" and "Timing contracts" above)
+# ============================================================================
+
+BR_DJNZ, BR_CALL, BR_RET = 0xC, 0xE, 0xF
+BR_ALWAYS = (0x0, BR_CALL, BR_RET)          # JMP, CALL, RET
+LOOP_INF, LOOP_CANCEL = 0x5, 0xF
+SHMEM_READS = (0x0, 0x2, 0x4)
+CALL_DEPTH = 2
+
+Regs = Tuple[Optional[int], ...]            # a value known at assembly time, or None
+UNKNOWN_REGS: Regs = (None,) * 4
+INFINITE = -1
+
+
+class Insn(NamedTuple):
+    op: int
+    sub: int
+    rd: int
+    rs: int
+    imm8: int
+    delay: int
+
+
+def decode(w: int) -> Insn:
+    return Insn((w >> 28) & 0xF, (w >> 24) & 0xF, (w >> 22) & 3, (w >> 20) & 3,
+                (w >> 12) & 0xFF, w & 0x1F)
+
+
+class Loop(NamedTuple):
+    """An armed hardware loop. `left` is the number of wraps still to come:
+    >= 1, INFINITE, or None if unknown (but at least 1)."""
+    start: int
+    end: int
+    left: Optional[int]
+
+
+class State(NamedTuple):
+    """Where a core can be when the instruction at `pc` is about to fire."""
+    pc: int
+    loop: Optional[Loop] = None
+    stack: Tuple[int, ...] = ()
+    regs: Regs = UNKNOWN_REGS
+
+
+class Step(NamedTuple):
+    """One way to leave an instruction. `state` is None if there is no successor."""
+    state: Optional[State]
+    cycles: Optional[int]       # fire to entry of the successor; None if unknown
+    note: str = ""
+    taken: bool = False
+
+
+def stall_reason(i: Insn) -> Tuple[str, bool]:
+    """(why the instruction can stall, whether `if_ready` may assume it does not)."""
+    if i.op == OP_WAIT:
+        kind = i.sub & 7
+        if kind in (2, 3, 4):
+            return "waits for a pin edge", False
+        if kind == 5:
+            return "waits for an NCO tick", False
+        return ("waits for an event level" if kind >= 6 else "waits for a pin level"), True
+    if i.op == OP_FIFO and i.sub == 0x0:
+        return "stalls while the TX FIFO is empty", True
+    if i.op == OP_FIFO and i.sub == 0x2:
+        return "stalls while the RX FIFO is full", True
+    if i.op == OP_SHOUT and i.sub & 8:
+        return "auto-pull stalls while the TX FIFO is empty", True
+    if i.op == OP_SHIN and i.sub & 8:
+        return "auto-push stalls while the RX FIFO is full", True
+    if i.op == OP_SHMEM:
+        if i.sub > 0x5:
+            return "is a reserved SHMEM operation", False
+        return "stalls until the shared bus is granted", True
+    return "", False
+
+
+def latency(i: Insn) -> int:
+    """Cycles between entering EX and firing when nothing outside interferes."""
+    return int(i.op == OP_SHMEM and i.sub in SHMEM_READS)
+
+
+def _regs_after(i: Insn, regs: Regs) -> Regs:
+    """Register values after a non-branch instruction, as far as they are constant."""
+    a, b = regs[i.rd], regs[i.rs]
+    new: Optional[int] = None
+    dest = i.rd
+    if i.op == OP_MOV:
+        if i.sub == 0x0:
+            new = i.imm8
+        elif i.sub in (1, 2, 3) and a is not None:
+            new = (a & ~(0xFF << (8 * i.sub))) | (i.imm8 << (8 * i.sub))
+        elif i.sub == 0x4:
+            new = b
+    elif i.op in (OP_ALU, OP_ALUI):
+        if i.sub >= 0x8 or (i.op == OP_ALUI and i.sub == 0x7):
+            return regs                     # compare only
+        if i.op == OP_ALUI:
+            b = i.imm8
+        if a is not None and b is not None:
+            new = (a + b, a - b, a & b, a | b, a ^ b, a << (b & 31), a >> (b & 31), ~b)[i.sub]
+            new &= 0xFFFFFFFF
+    elif i.op == OP_SHMEM:                  # loads write rd, post-increment writes rs
+        regs = regs[:i.rs] + (None,) + regs[i.rs + 1:]
+    elif (i.op in (OP_SHOUT, OP_SHIN, OP_IN) or (i.op == OP_FIFO and i.sub <= 0x1)
+          or (i.op == OP_CSR and i.sub == 0x1) or (i.op == OP_BIT and i.sub in (0x2, 0x3))):
+        pass                                # writes rd with a value not tracked here
     else:
-        for i, w in enumerate(words):
+        return regs
+    return regs[:dest] + (new,) + regs[dest + 1:]
+
+
+def _loop_count(i: Insn, regs: Regs) -> Optional[int]:
+    """Number of times a LOOP runs its body (0 counts as 1), or None if unknown."""
+    if i.sub == LOOP_INF:
+        return INFINITE
+    if i.sub in (0x0, 0x1):
+        val = regs[2] if i.sub == 0x0 else regs[i.rs]
+        return None if val is None else max(1, val & 0x3FFF)
+    return {0x2: ((i.rd << 2) | i.rs) + 1, 0x3: 32, 0x4: 8}.get(i.sub, 1)
+
+
+def steps(words: List[int], st: State) -> List[Step]:
+    """Every way execution can continue after the instruction at st.pc fires."""
+    i = decode(words[st.pc])
+    pc, loop, stack, regs = st
+    nxt = (pc + 1) & 0xFF
+
+    if (i.op == OP_SYS and i.sub == 0x1) or i.op == OP_EXT:
+        return [Step(None, None, "halts")]
+
+    cycles: Optional[int] = 1 + i.delay
+    if i.op == OP_BIT and i.sub == 0x5:     # ADD_DELAY
+        val = regs[i.rs]
+        cycles = None if val is None else 1 + ((val + i.delay) & 0xFFF)
+
+    out: List[Step] = []
+    if i.op == OP_BR:
+        may_take, may_fall = True, i.sub not in BR_ALWAYS
+        taken_regs = regs
+        if i.sub == BR_DJNZ:
+            val = regs[i.rd]
+            left = None if val is None else (val - 1) & 0xFFFFFFFF
+            may_take, may_fall = left != 0, not left
+            taken_regs = regs[:i.rd] + (left,) + regs[i.rd + 1:]
+            regs = regs[:i.rd] + (0,) + regs[i.rd + 1:]
+        if may_take:
+            if i.sub == BR_RET and not stack:
+                out.append(Step(None, 2, "returns without a CALL"))
+            elif i.sub == BR_CALL and len(stack) == CALL_DEPTH:
+                out.append(Step(None, 2, f"nests CALL more than {CALL_DEPTH} deep"))
+            else:
+                target = stack[-1] if i.sub == BR_RET else i.imm8
+                new_stack = (stack[:-1] if i.sub == BR_RET else
+                             stack + (nxt,) if i.sub == BR_CALL else stack)
+                out.append(Step(State(target, loop, new_stack, taken_regs), 2,
+                                "branch taken", True))
+        if not may_fall:
+            return out
+    else:
+        regs = _regs_after(i, regs)
+
+    # Not a taken branch from here on.
+    if i.op == OP_LOOP:                     # replaces the armed loop, never its own end
+        count = 1 if i.sub == LOOP_CANCEL else _loop_count(i, regs)
+        if count is None or count == 1:
+            out.append(Step(State(nxt, None, stack, regs), cycles))
+        if count is None or count != 1:
+            left = count if count in (None, INFINITE) else count - 1
+            out.append(Step(State(nxt, Loop(nxt, i.imm8, left), stack, regs), cycles))
+    elif loop and pc == loop.end:
+        left = loop.left
+        if left in (None, INFINITE) or left > 1:
+            again = loop._replace(left=left if left in (None, INFINITE) else left - 1)
+            out.append(Step(State(loop.start, again, stack, regs), cycles, "loop wraps"))
+        if left in (None, 1):               # last wrap: the loop disarms
+            out.append(Step(State(loop.start, None, stack, regs), cycles, "loop wraps"))
+    else:
+        out.append(Step(State(nxt, loop, stack, regs), cycles,
+                        "branch not taken" if i.op == OP_BR else ""))
+
+    return [s if s.state is None or s.state.pc < len(words)
+            else Step(None, s.cycles, "runs past the last instruction") for s in out]
+
+
+class Reach:
+    """All states reachable from PC 0, with loop counts abstracted to "unknown"
+    and register values that differ between paths merged to "unknown"."""
+
+    def __init__(self, words: List[int]):
+        self.regs: Dict[State, Regs] = {}
+        self.edges: Dict[State, List[Step]] = {}
+        self.dead_ends: Dict[Tuple[int, str], None] = {}    # ordered set of (pc, note)
+        if not words:
+            return
+        work = [State(0)]
+        self.regs[State(0)] = UNKNOWN_REGS
+        while work:
+            key = work.pop()
+            self.edges[key] = []
+            for step in steps(words, key._replace(regs=self.regs[key])):
+                if step.state is None:
+                    if step.note != "halts":
+                        self.dead_ends[(key.pc, step.note)] = None
+                    continue
+                st = step.state
+                if st.loop and st.loop.left != INFINITE:
+                    st = st._replace(loop=st.loop._replace(left=None))
+                dst = st._replace(regs=UNKNOWN_REGS)
+                self.edges[key].append(step._replace(state=dst))
+                old = self.regs.get(dst)
+                new = st.regs if old is None else tuple(
+                    x if x == y else None for x, y in zip(old, st.regs))
+                if new != old:
+                    self.regs[dst] = new
+                    work.append(dst)
+
+    def at(self, pc: int) -> List[State]:
+        return [k._replace(regs=r) for k, r in self.regs.items() if k.pc == pc]
+
+
+def _check_branch_delays(prog: Program, permissive: bool) -> None:
+    for pc, w in enumerate(prog.words):
+        i = decode(w)
+        if i.op != OP_BR or not i.delay:
+            continue
+        if i.sub not in BR_ALWAYS:
+            prog.warnings.append(
+                f"{prog.where(pc)} -> DELAY is ignored when the branch is taken "
+                f"(taken: 2 cycles, not taken: {1 + i.delay})")
+            continue
+        msg = (f"{prog.where(pc)} -> DELAY has no effect on an unconditional branch, "
+               f"which always takes 2 cycles; use a NOP with DELAY instead")
+        if not permissive:
+            raise SyntaxError(msg)
+        prog.warnings.append(msg)
+
+
+def _check_call_at_loop_end(prog: Program, permissive: bool) -> None:
+    for pc, w in enumerate(prog.words):
+        i = decode(w)
+        if i.op != OP_LOOP or i.sub == LOOP_CANCEL or i.imm8 >= len(prog.words):
+            continue
+        end = decode(prog.words[i.imm8])
+        if end.op == OP_BR and end.sub == BR_CALL:
+            msg = (f"{prog.where(i.imm8)} -> CALL is the last instruction of the loop at "
+                   f"PC={pc} and would return past it; put a NOP after the CALL "
+                   f"and end the loop there")
+            if not permissive:
+                raise SyntaxError(msg)
+            prog.warnings.append(msg)
+
+
+def _analyse(prog: Program, boundaries: Set[int], fallback: bool) -> None:
+    reach = Reach(prog.words)
+    broken = []
+    for pc, note in reach.dead_ends:
+        msg = f"{prog.where(pc)} -> {note}"
+        if "CALL" in note:                  # what runs next is unknown, so nothing is covered
+            broken.append(f"{msg}; the code that follows cannot be analysed")
+        else:
+            prog.warnings.append(f"{msg} on some path; what the IMEM holds there is not checked")
+    seen = {k.pc for k in reach.regs}
+    unseen = sorted(set(prog.text) - seen)
+    if unseen and not broken:
+        prog.warnings.append(f"{prog.where(unseen[0])} -> cannot be reached from PC 0 and is not "
+                             f"checked ({len(unseen)} such instruction(s))")
+    for c in prog.contracts:
+        _check_contract(prog, reach, boundaries, c)
+        if broken:
+            c.problems.extend(broken)
+            if c.verdict != "VIOLATED":
+                c.verdict = "UNPROVEN"
+    if fallback:
+        prog.fallback_problems = broken + _fallback_problems(prog, reach)
+
+
+MAX_NODES = 300_000     # per contract; beyond this the analysis gives up as UNPROVEN
+
+
+def _check_contract(prog: Program, reach: Reach, boundaries: Set[int], c: Contract) -> None:
+    """Follow every path from the `.bit` to its next boundary, shortest first."""
+    words = prog.words
+    horizon = 2 * c.cycles + 256            # how far to look for the boundary of a late path
+    nodes: List[Tuple[State, int, int, str]] = []   # state, fire cycle, parent, note
+    heap: List[Tuple[int, int]] = []
+    visited: Set[Tuple[State, int]] = set()
+    found: Dict[Tuple[str, int], str] = {}  # one problem per kind and place: the shortest
+    assumes: Dict[int, None] = {}
+    violated = False
+    overdue = -1                            # first instruction to fire after N, no boundary yet
+
+    def push(st: State, at: int, parent: int, note: str) -> None:
+        # Past N the path is wrong already, so only its earliest arrival matters.
+        key = (st, min(at, c.cycles + 1))
+        if key not in visited:
+            visited.add(key)
+            nodes.append((st, at, parent, note))
+            heapq.heappush(heap, (at, len(nodes) - 1))
+
+    def problem(kind: str, node: int, text: str, wrong: bool) -> None:
+        nonlocal violated
+        violated |= wrong
+        pc = nodes[node][0].pc
+        if (kind, pc) not in found:
+            found[(kind, pc)] = text + _format_path(prog, nodes, node)
+
+    for st in reach.at(c.pc):
+        push(st, 0, -1, "")
+    if not nodes:
+        problem_text = "the contract cannot be reached from PC 0, so nothing was checked"
+        c.problems, c.verdict = [problem_text], "UNPROVEN"
+        return
+
+    while heap:
+        at, n = heapq.heappop(heap)
+        st, _, parent, _ = nodes[n]
+        insn = decode(words[st.pc])
+        if len(nodes) > MAX_NODES:
+            problem("limit", n, "too many paths to check", False)
+            break
+        if parent >= 0:
+            why, assumable = stall_reason(insn)
+            if why and not (assumable and c.if_ready):
+                if at > c.cycles:
+                    problem("late", n, f"at least {at} cycles, expected {c.cycles}", True)
+                else:
+                    hint = "; '.bit N if_ready' would assume that it does not" if assumable else ""
+                    problem("stall", n, f"length depends on an external event: "
+                            f"PC={st.pc} {why}{hint}", False)
+                continue
+            if why:
+                assumes[st.pc] = None
+            if st.pc in boundaries:
+                if at != c.cycles:
+                    problem("length", n, f"{at} cycles to the next boundary, "
+                            f"expected {c.cycles}", True)
+                continue
+        if at > c.cycles and overdue < 0:
+            overdue = n
+        if at > horizon:
+            break
+        for step in steps(words, st):
+            if step.state is None:
+                problem("end", n, f"PC={st.pc} {step.note} before the next boundary", True)
+            elif step.cycles is None:
+                problem("delay", n, f"ADD_DELAY at PC={st.pc} uses a register value that is "
+                        f"not a known constant", False)
+            else:
+                fire = at + step.cycles + latency(decode(words[step.state.pc]))
+                push(step.state, fire, n, step.note)
+
+    # Every overdue path is wrong. Normally the boundary it reaches late is reported;
+    # if there is none (it loops, or goes past the horizon), report the path itself.
+    if overdue >= 0 and not violated:
+        problem("none", overdue, f"no boundary within {nodes[overdue][1]} cycles, "
+                f"expected one at {c.cycles}", True)
+    c.problems = list(found.values())
+    c.assumes = [f"{prog.where(pc)} {stall_reason(decode(words[pc]))[0]}" for pc in sorted(assumes)]
+    c.verdict = ("VIOLATED" if violated else "UNPROVEN" if found else
+                 "CONDITIONAL" if assumes else "PROVEN")
+
+
+def _format_path(prog: Program, nodes: List[Tuple[State, int, int, str]], node: int) -> str:
+    rows: List[str] = []
+    leaving = ""                            # how the next instruction was reached
+    while node >= 0:
+        st, at, node, note = nodes[node]
+        lineno, stmt = prog.text.get(st.pc, (0, "nop (gap left by .org)"))
+        rows.append(f"    cycle {at:4d}  PC {st.pc:3d}  line {lineno:3d}  {stmt}"
+                    + (f"   <{leaving}>" if leaving else ""))
+        leaving = note
+    rows.reverse()
+    if len(rows) > 40:
+        rows[20:-15] = [f"    ... {len(rows) - 35} more instructions ..."]
+    return "".join("\n" + r for r in rows)
+
+
+def _fallback_problems(prog: Program, reach: Reach) -> List[str]:
+    """Reachable loop shapes that chip 1a05849 runs differently (see "Fallback mode")."""
+    found: Dict[Tuple[str, int], str] = {}
+
+    def end_runs_again(st: State) -> bool:
+        """Can the loop armed in `st` reach its end before another LOOP replaces it?"""
+        todo, seen = [st], {st}
+        while todo:
+            cur = todo.pop()
+            if cur.pc == cur.loop.end:
+                return True
+            if decode(prog.words[cur.pc]).op == OP_LOOP:
+                continue
+            for step in reach.edges[cur]:
+                if step.state.loop and step.state not in seen:
+                    seen.add(step.state)
+                    todo.append(step.state)
+        return False
+
+    for st, out in reach.edges.items():
+        i = decode(prog.words[st.pc])
+        if i.op == OP_LOOP and i.sub != LOOP_CANCEL and i.delay and i.imm8 == st.pc + 1:
+            if _loop_count(i, reach.regs[st]) != 1:
+                found[("R3", st.pc)] = ("DELAY on a LOOP with a one-instruction body runs the body "
+                                        "only once; put the DELAY on a NOP before the LOOP")
+        if not st.loop:
+            continue
+        end = st.loop.end
+        near_end = st.pc in (end, (end - 1) & 0xFF)
+        if i.op == OP_LOOP and near_end:
+            found[("R2", st.pc)] = (f"LOOP or LOOP_CANCEL at or just before PC={end}, the end of a "
+                                    f"loop that is still armed, comes too late to stop its wrap")
+        for step in out:
+            if not step.taken:
+                continue
+            if step.state.pc == end:
+                found[("R1", st.pc)] = (f"a taken branch to PC={end}, the end of the armed loop, "
+                                        f"leaves the loop; branch to a NOP before it instead")
+            elif near_end and st.loop.left != INFINITE and end_runs_again(step.state):
+                found[("R2", st.pc)] = (f"a taken branch at or just before PC={end}, the end of the "
+                                        f"armed loop, uses up a loop count; keep at least one "
+                                        f"instruction between the branch and the loop end")
+    # States in which the "infinite" flag of an earlier LOOP_INF may still be set
+    todo = [st for st in reach.edges if decode(prog.words[st.pc])[:2] == (OP_LOOP, LOOP_INF)]
+    seen = set(todo)
+    while todo:
+        st = todo.pop()
+        i = decode(prog.words[st.pc])
+        if i.op == OP_LOOP and i.sub not in (LOOP_INF, LOOP_CANCEL):
+            body = (i.imm8 - st.pc) & 0xFF
+            if i.delay or body not in (1, 2):
+                continue                    # clears the flag
+            count = _loop_count(i, reach.regs[st])
+            if count is None or count > (3 if body == 1 else 2):
+                found[("STALE_INF", st.pc)] = (
+                    "a counted LOOP with a body of one or two instructions never ends if LOOP_INF "
+                    "ran before it; lengthen the body"
+                    + (" or put a DELAY on the LOOP" if body == 2 else ""))
+        for step in reach.edges[st]:
+            if step.state not in seen:
+                seen.add(step.state)
+                todo.append(step.state)
+    return [f"{prog.where(pc)} -> {rule}: {text}" for (rule, pc), text in sorted(
+        found.items(), key=lambda kv: (kv[0][1], kv[0][0]))]
+
+
+def main(argv: List[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="CHRONOS-4 assembler")
+    ap.add_argument("file")
+    ap.add_argument("-o", metavar="out.hex", help="write the words to a file instead of stdout")
+    ap.add_argument("--fallback", action="store_true",
+                    help="reject loop patterns that the first chip (1a05849) runs differently")
+    args = ap.parse_args(argv)
+    with open(args.file) as f:
+        src = f.read()
+    try:
+        prog = build(src, fallback=args.fallback)
+        for msg in prog.warnings:
+            print(f"warning: {msg}", file=sys.stderr)
+        for c in prog.contracts:
+            if not c.problems:
+                print(c, file=sys.stderr)
+        prog.check()
+    except SyntaxError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    if args.o:
+        with open(args.o, "w") as f:
+            for w in prog.words:
+                f.write(f"{w:08X}\n")
+        print(f"Assembled {len(prog.words)} instructions -> {args.o}")
+    else:
+        for i, w in enumerate(prog.words):
             print(f"{i:3d}: 0x{w:08X}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
