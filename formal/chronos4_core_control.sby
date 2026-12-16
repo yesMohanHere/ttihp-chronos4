@@ -1,0 +1,62 @@
+# Control properties of chronos4_core: these pass on 1a05849.
+# Run one task at a time: sby -f chronos4_core_control.sby <task>
+#
+# Controls for any RTL:
+#   basic  full induction proof, nothing excluded: DELAY and loop cycle timing,
+#          2-cycle taken branch, nothing executes after HALT, the executed word is
+#          the one stored at its address. Its helper invariants (INV_PIPE) name the
+#          delay counter and the valid flags.
+#   flow   next-PC property (branches, calls, loops) with the trigger of every loop
+#          defect excluded. Bounded, no helper invariants.
+#   cover  under the exclusions of flow, the interesting loops run to completion
+#   trig   without exclusions, every excluded situation is reachable
+# Only for 1a05849:
+#   flow_1a05849  flow as a full induction proof. INV_LOOP describes how that RTL
+#          counts loop ends when it fetches them, so RTL that counts at execution
+#          fails these helpers (i_*) although the property (a_flow) holds.
+[tasks]
+basic safety
+flow_1a05849 safety
+flow bounded
+cover reach
+trig reach
+
+[options]
+safety: mode prove
+safety: depth 4
+bounded: mode bmc
+bounded: depth 12
+reach: mode cover
+reach: depth 24
+
+[engines]
+smtbmc yices
+
+[script]
+basic: read_verilog -sv -formal -mem2reg -DP_BASIC -DINV_PIPE chronos4_core_props.sv
+flow_1a05849:  read_verilog -sv -formal -mem2reg -DP_FLOW -DINV_PIPE -DINV_LOOP -DNO_R1 -DNO_R2 -DNO_BREND -DNO_R3 -DNO_S2 -DNO_REPL -DNO_CANCEL chronos4_core_props.sv
+flow:  read_verilog -sv -formal -mem2reg -DP_FLOW -DNO_R1 -DNO_R2 -DNO_BREND -DNO_R3 -DNO_S2 -DNO_REPL -DNO_CANCEL chronos4_core_props.sv
+cover: read_verilog -sv -formal -mem2reg -DP_COVER -DCOVER_LOOPS -DSIMPLE_RUN -DPROGRAM_ROM -DNO_R1 -DNO_R2 -DNO_BREND -DNO_R3 -DNO_S2 -DNO_REPL -DNO_CANCEL chronos4_core_props.sv
+trig:  read_verilog -sv -formal -mem2reg -DP_COVER -DCOVER_TRIGGERS -DPROGRAM_ROM chronos4_core_props.sv
+read_verilog -formal -mem2reg chronos4_core.v chronos4_core_stubs.v
+hierarchy -check -top chronos4_core_props
+proc
+# Probes connect here, by name. After this an unconnected probe or port is an
+# error, not a free value: the log must contain no "has no driver" warning.
+flatten
+check -assert
+basic: select -assert-count 2 w:u_core.wb_data w:u_core.alu_res
+basic: cutpoint w:u_core.wb_data w:u_core.alu_res
+flow_1a05849: select -assert-count 2 w:u_core.wb_data w:u_core.alu_res
+flow_1a05849: cutpoint w:u_core.wb_data w:u_core.alu_res
+flow: select -assert-count 2 w:u_core.wb_data w:u_core.alu_res
+flow: cutpoint w:u_core.wb_data w:u_core.alu_res
+prep -top chronos4_core_props
+check -assert
+
+[files]
+../src/chronos4_core.v
+../src/chronos4_defs.vh
+chronos4_core_props.sv
+chronos4_core_inv.svh
+chronos4_core_stubs.v
