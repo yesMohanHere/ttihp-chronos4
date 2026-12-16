@@ -20,7 +20,7 @@ from cocotb.triggers import ClockCycles, RisingEdge, Timer
 
 from pinmon.i2c import (
     I2CContentError, I2CFramingError, I2CTarget, I2CTimingError,
-    check_content, check_timing, decode, self_test,
+    check_content, decode, self_test, validate,
 )
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -106,18 +106,15 @@ async def _run(dut, words):
     return samples, received
 
 
-def _assert_content(trace, expected):
-    try:
-        check_content(trace, expected)
-    except I2CContentError as exc:
-        raise AssertionError(str(exc)) from None
+def _assert_valid(samples, expected, *defects):
+    """Run the self-tested ``validate``; only the errors in ``defects`` become failures.
 
-
-def _assert_timing(trace):
-    """Fast-mode limits. Standard-mode is slower in every one, so 100 kHz passes too."""
+    The limits are those of Fast-mode. Standard-mode is slower in every one of them, so
+    firmware running at 100 kHz passes too.
+    """
     try:
-        check_timing(trace, fclk_hz=FCLK_HZ, mode="fast")
-    except I2CTimingError as exc:
+        validate(samples, expected, fclk_hz=FCLK_HZ, mode="fast")
+    except defects as exc:
         raise AssertionError(str(exc)) from None
 
 
@@ -155,19 +152,15 @@ async def test_i2c_read_control(dut):
 @cocotb.test(expect_fail=True)
 async def test_F4_i2c_exceeds_fast_mode_rate(dut):
     samples, _ = await _run(dut, [command(WRITE, 0x6B)])
-    trace = decode(samples)
-    check_content(trace, "S A0/ACK 6B/ACK P")
-    _assert_timing(trace)
+    _assert_valid(samples, "S A0/ACK 6B/ACK P", I2CTimingError)
 
 
 @cocotb.test(expect_fail=True)
 async def test_F4_i2c_read(dut):
     """The controller must release SDA, NACK the last byte and hand it to the host."""
     samples, received = await _run(dut, [command(READ, 0x00)])
-    trace = decode(samples)
-    _assert_content(trace, "S A1/ACK 96/NACK P")
+    _assert_valid(samples, "S A1/ACK 96/NACK P", I2CContentError, I2CTimingError)
     _assert_received(received, READ_BYTE)
-    _assert_timing(trace)
 
 
 @cocotb.test(expect_fail=True)
@@ -175,7 +168,6 @@ async def test_F4_i2c_repeated_start(dut):
     """Write a register number, then read it back without a STOP in between."""
     samples, received = await _run(
         dut, [command(WRITE, 0x10, repeated_start=True), command(READ, 0xFF)])
-    trace = decode(samples)
-    _assert_content(trace, "S A0/ACK 10/ACK Sr A1/ACK 96/NACK P")
+    _assert_valid(samples, "S A0/ACK 10/ACK Sr A1/ACK 96/NACK P",
+                  I2CContentError, I2CTimingError)
     _assert_received(received, READ_BYTE)
-    _assert_timing(trace)
