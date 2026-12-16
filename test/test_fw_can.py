@@ -2,25 +2,30 @@
 """CAN transmitter firmware, checked on the CAN_TX pin by the decoder in pinmon/can.py.
 
 test_can_decoder_*  decoder self-tests on generated waveforms (the chip is not used)
-test_can_control_*  must pass: they prove that the capture, the decoder and the frame
-                    contents are right, so a failing F1 test points at the firmware
-test_F1_*           defect F1, one test per symptom. Each has one `assert`, for its own
-                    symptom. Anything else that goes wrong raises CheckError, which cocotb
-                    does not accept as an expected failure.
-
-The fix for F1 removes the four expect_fail markers.
+test_can_control_*  prove that the capture, the decoder and the frame contents are right,
+                    so a failing F1 test points at the firmware
+test_F1_*           regression tests for defect F1, one test per symptom. Each has one
+                    `assert`, for its own symptom. Anything else that goes wrong raises
+                    CheckError.
+test_can_tx_*       the rest of the firmware's interface: payload length, stuffing corner
+                    cases, bit rate, FIFO timing and the pin before the first frame
 """
 
+import itertools
 import random
+import re
 
 import cocotb
 from cocotb.triggers import ClockCycles, RisingEdge
 
 from pinmon import can
-from test import CSR_MAP, assemble, load_fw, pack_crc_cfg, pack_pin_cfg, reset_dut
+from test import (CSR_MAP, FW_DIR, GADDR_FIFO_STAT, assemble, load_fw, pack_crc_cfg,
+                  pack_pin_cfg, reset_dut)
 
 CLK_NS = 16.666             # reset_dut() runs the clock at this period
 CAN_TX = 1                  # uo_out bit driven by VOUT[8]
+BIT_CLOCKS = 120            # can_tx.asm as shipped: 500 kbit/s at 60 MHz
+FIFO_DEPTH = 4
 
 # Remote frames with DLC 8 have a header without five equal bits, so stuffing can be
 # placed exactly where a test needs it. (identifier, data, rtr, dlc)
@@ -54,50 +59,76 @@ def longest_run(bits):
 # Pins and firmware interface
 # ---------------------------------------------------------------------------
 
-async def capture_can_tx(dut, program, fifo_words, idle=6000, quiet=8000, limit=120_000):
-    """Run `program` on core 0 and record CAN_TX on every clock. At 125 kbit/s (480 clocks
-    per bit), `idle` is longer than the 11 recessive bits needed before the first frame, and
-    `quiet` is longer than the 13 that follow the last one."""
-    host = await reset_dut(dut)
+async def setup_core(host, program, out_base=8, oe_mask=0):
+    """Load and configure core 0 without starting it."""
     await host.write_imem(0, 0, program)
-    await host.write_csr(0, CSR_MAP["PIN_CFG"], pack_pin_cfg(out_base=8))
-    await host.write_csr(0, CSR_MAP["OUT_MASK"], 1 << 8)
+    await host.write_csr(0, CSR_MAP["PIN_CFG"], pack_pin_cfg(out_base=out_base))
+    await host.write_csr(0, CSR_MAP["OUT_MASK"], 1 << out_base)
+    await host.write_csr(0, CSR_MAP["OE_MASK"], oe_mask)
     await host.write_csr(0, CSR_MAP["CRC_POLY"], 0x4599)
     await host.write_csr(0, CSR_MAP["CRC_INIT"], 0)
     await host.write_csr(0, CSR_MAP["CRC_XOR"], 0)
     await host.write_csr(0, CSR_MAP["CRC_CFG"],
                          pack_crc_cfg(lsb_first=0, width=15, stuff_lim=5, stuff_mode=1))
+
+
+def can_tx_level(dut):
+    return (int(dut.uo_out.value) >> CAN_TX) & 1
+
+
+async def record(dut, samples, quiet, limit, level=can_tx_level):
+    """Append one pin level per clock until the bus was recessive for `quiet` clocks after
+    the last frame."""
+    recessive = 0
+    started = False
+    while len(samples) < limit and not (started and recessive >= quiet):
+        await RisingEdge(dut.clk)
+        samples.append(level(dut))
+        started = started or (not samples[-1] and 1 in samples[-2:-1])
+        recessive = recessive + 1 if samples[-1] else 0
+
+
+async def push_frames(host, word_groups):
+    """Push one group of words per frame, each only when it fits: the FIFO drops the excess."""
+    for words in word_groups:
+        require(len(words) <= FIFO_DEPTH, f"a frame of {len(words)} words does not fit the FIFO")
+        while True:
+            full, _, level = fifo_level((await host.read_bus(GADDR_FIFO_STAT, 1))[0])
+            if (FIFO_DEPTH if full else level) + len(words) <= FIFO_DEPTH:
+                break
+        await host.push_tx_fifo(0, words)
+
+
+def fifo_level(status):
+    """(full, empty, level modulo 4) of core 0's TX FIFO."""
+    return (status >> 7) & 1, (status >> 6) & 1, (status >> 4) & 3
+
+
+async def capture_can_tx(dut, program, word_groups, idle=6000, quiet=8000, limit=120_000):
+    """Run `program` on core 0 and record CAN_TX on every clock. At 125 kbit/s (480 clocks
+    per bit), `idle` is longer than the 11 recessive bits needed before the first frame, and
+    `quiet` is longer than the 13 that follow the last one."""
+    host = await reset_dut(dut)
+    await setup_core(host, program)
     await host.set_run(0x01)
     await ClockCycles(dut.clk, 30)
 
     samples = []
-
-    async def record():
-        recessive = 0
-        started = False
-        while len(samples) < limit and not (started and recessive >= quiet):
-            await RisingEdge(dut.clk)
-            level = (int(dut.uo_out.value) >> CAN_TX) & 1
-            samples.append(level)
-            started = started or not level
-            recessive = recessive + 1 if level else 0
-
-    task = cocotb.start_soon(record())
-    if fifo_words:
+    task = cocotb.start_soon(record(dut, samples, quiet, limit))
+    if word_groups:
         await ClockCycles(dut.clk, idle)
-        await host.push_tx_fifo(0, fifo_words)
+        await push_frames(host, word_groups)
     await task
     return samples
 
 
 def fifo_words(frame):
-    """can_tx.asm takes the unstuffed SOF..data bits, left-aligned, and their count."""
+    """can_tx.asm takes the first 32 unstuffed SOF..data bits, left-aligned, then the number
+    of these bits, then the remaining bits."""
     bits = can.frame_bits(*frame)[:-can.CRC_BITS]
-    require(len(bits) <= 32, f"{len(bits)} bits do not fit the one-word firmware interface")
-    word = 0
-    for i, b in enumerate(bits):
-        word |= b << (31 - i)
-    return [word, len(bits)]
+    words = [int("".join(map(str, bits[i:i + 32])).ljust(32, "0"), 2)
+             for i in range(0, len(bits), 32)]
+    return [words[0], len(bits)] + words[1:]
 
 
 def content(frame):
@@ -106,8 +137,12 @@ def content(frame):
 
 async def send(dut, *frames):
     """Send frames back to back through the firmware and decode the pin."""
-    words = [w for f in frames for w in fifo_words(f)]
-    result = can.decode(await capture_can_tx(dut, load_fw("can_tx.asm"), words), CLK_NS)
+    words = [fifo_words(f) for f in frames]
+    return judge_capture(dut, await capture_can_tx(dut, load_fw("can_tx.asm"), words))
+
+
+def judge_capture(dut, samples):
+    result = can.decode(samples, CLK_NS)
     for f in result.frames:
         dut._log.info(f"CAN_TX id=0x{f.can_id or 0:03X} dlc={f.dlc} data={f.data} "
                       f"crc={f.crc} stuff_bits={f.stuff_bits}")
@@ -282,7 +317,7 @@ async def test_can_decoder_rejects_incomplete_captures(dut):
 
 
 # ---------------------------------------------------------------------------
-# Controls: pass today
+# Controls
 # ---------------------------------------------------------------------------
 
 @cocotb.test()
@@ -316,7 +351,7 @@ async def test_can_control_frame_contents(dut):
 # Defect F1
 # ---------------------------------------------------------------------------
 
-@cocotb.test(expect_fail=True)
+@cocotb.test()
 async def test_F1_can_crc_sequence_is_stuffed(dut):
     bits = can.frame_bits(*STUFF_IN_CRC)
     require(longest_run(bits[:-can.CRC_BITS + 4]) < 5 and longest_run(bits) > 5, "wrong test frame")
@@ -327,7 +362,7 @@ async def test_F1_can_crc_sequence_is_stuffed(dut):
             report(result))
 
 
-@cocotb.test(expect_fail=True)
+@cocotb.test()
 async def test_F1_can_stuff_bit_counts_towards_next_run(dut):
     bits = can.frame_bits(*STUFF_BIT_COUNTS)
     require(bits[:11] == [0] * 5 + [1] * 6 and longest_run(bits[11:]) < 5, "wrong test frame")
@@ -338,7 +373,7 @@ async def test_F1_can_stuff_bit_counts_towards_next_run(dut):
             report(result))
 
 
-@cocotb.test(expect_fail=True)
+@cocotb.test()
 async def test_F1_can_bit_time_is_uniform(dut):
     result = await send(dut, NO_STUFFING)
     require([content(f) for f in result.frames] == [NO_STUFFING] and not result.having("crc", "stuff"),
@@ -347,7 +382,7 @@ async def test_F1_can_bit_time_is_uniform(dut):
     assert not errors, f"F1: uneven bit times: {errors[0]}"
 
 
-@cocotb.test(expect_fail=True)
+@cocotb.test()
 async def test_F1_can_end_of_frame_is_complete(dut):
     """CRC delimiter, ACK slot, ACK delimiter, 7 end-of-frame and 3 intermission bits must
     pass before the next frame. Only visible when a second frame is already waiting."""
@@ -356,3 +391,188 @@ async def test_F1_can_end_of_frame_is_complete(dut):
             report(result))
     errors = result.having("form")
     assert not errors, f"F1: end of frame is too short: {errors[0]}"
+
+
+# ---------------------------------------------------------------------------
+# The rest of the firmware's interface
+# ---------------------------------------------------------------------------
+
+def can_tx_source(hold=None):
+    """can_tx.asm, optionally with another value for its bit time constant."""
+    source = (FW_DIR / "can_tx.asm").read_text()
+    if hold is not None:
+        require(source.count("\n.equ HOLD, ") == 1, "HOLD is not defined exactly once")
+        source = re.sub(r"\n\.equ HOLD, \d+", f"\n.equ HOLD, {hold}", source)
+    return source
+
+
+def runs_of(samples):
+    """[(level, clocks)]"""
+    return [(level, len(list(group))) for level, group in itertools.groupby(samples)]
+
+
+def uneven_runs(samples, bit_clocks):
+    """Runs inside frames that are not a whole number of bits, to the clock. The decoder
+    accepts 1.58 %, which hides an error of one clock."""
+    return [(level, n) for level, n in runs_of(samples)[1:-1]
+            if n < can.IDLE_BITS * bit_clocks and n % bit_clocks]
+
+
+def check_frames(dut, samples, frames, bit_clocks=BIT_CLOCKS):
+    """Every frame arrived, nothing is wrong with any of them, every bit is exact."""
+    result = judge_capture(dut, samples)
+    assert [content(f) for f in result.frames] == list(frames), report(result)
+    assert not result.violations, report(result)
+    uneven = uneven_runs(samples, bit_clocks)
+    assert not uneven, f"not a multiple of {bit_clocks} clocks: {uneven[:8]}"
+    assert abs(result.bit_ns / (bit_clocks * CLK_NS) - 1) < 1e-6
+    assert result.bit_rate < can.MAX_BIT_RATE * 1.001
+    return result
+
+
+def stuffed_after(bits):
+    """Indices of the unstuffed bits that are followed by a stuff bit."""
+    out, last, same = [], None, 0
+    for i, b in enumerate(bits):
+        same = same + 1 if b == last else 1
+        last = b
+        if same == can.STUFF_RUN:
+            out.append(i)
+            last, same = 1 - b, 1
+    return out
+
+
+@cocotb.test()
+async def test_can_tx_0_to_8_data_bytes(dut):
+    """Every data length, sent back to back while the host refills the FIFO."""
+    rng = random.Random(8)
+    frames = [(rng.getrandbits(11), rng.randbytes(n), 0, n) for n in range(9)]
+    samples = await capture_can_tx(dut, load_fw("can_tx.asm"), [fifo_words(f) for f in frames],
+                                   limit=200_000)
+    check_frames(dut, samples, frames)
+    gaps = [n for level, n in runs_of(samples)[1:-1] if level and n >= can.IDLE_BITS * BIT_CLOCKS]
+    assert len(gaps) == len(frames) - 1
+
+
+@cocotb.test()
+async def test_can_tx_stuffing_corner_cases(dut):
+    """A stuff bit at every place where the firmware changes state, for both levels."""
+    crc = -can.CRC_BITS
+    cases = (   # identifier, data, level before the stuff bit, range of its unstuffed index
+        (0x501, "0000ff42", 0, (31, 32)),               # last bit of a FIFO word
+        (0x3C8, "98ffff", 1, (31, 32)),
+        (0x3CF, "65003b2663030028", 0, (63, 64)),
+        (0x109, "ffffffffffffff00", 1, (63, 64)),
+        (0x5E7, "0000f4", 0, (32, 35)),                 # run that spans two FIFO words
+        (0x5BF, "ffff0000", 1, (32, 35)),
+        (0x3E6, "a0", 0, (crc - 1, crc)),               # last data bit
+        (0x73C, "921a00a2ff007bff", 1, (crc - 1, crc)),
+        (0x501, "0000ff42", 0, (crc, crc + 4)),         # run that spans data and CRC
+        (0x284, "ff9d000fffffff9b", 1, (crc, crc + 4)),
+        (0x764, "ff00ff002b000086", 0, (-1, 0)),        # last CRC bit
+        (0x0BF, "0e0097", 1, (-1, 0)),
+    )
+    frames = []
+    for can_id, text, level, (first, end) in cases:
+        data = bytes.fromhex(text)
+        bits = can.frame_bits(can_id, data)
+        if first < 0:
+            first, end = first + len(bits), end + len(bits)
+        require(any(first <= i < end and bits[i] == level for i in stuffed_after(bits)),
+                f"0x{can_id:03X} {text} has no stuff bit after {level} at {first}..{end - 1}")
+        frames.append((can_id, data, 0, len(data)))
+    # A stuff bit and the four bits after it are equal, so they need a stuff bit of their own:
+    # level before the first stuff bit, in the data field or in the CRC sequence
+    for can_id, text, level, field in ((0x168, "0e41f9", 0, "data"), (0x59C, "7c0c", 1, "data"),
+                                       (0x10B, "fb", 0, "crc"), (0x33A, "e625", 1, "crc")):
+        data = bytes.fromhex(text)
+        bits = can.frame_bits(can_id, data)
+        after = stuffed_after(bits)
+        crc_start = len(bits) - can.CRC_BITS
+        first, end = (crc_start, len(bits)) if field == "crc" else (can.HEADER_BITS, crc_start)
+        require(any(first <= i and i + 4 < end and i + 4 in after and bits[i] == level
+                    for i in after), f"0x{can_id:03X} {text} has no chained stuff bits")
+        frames.append((can_id, data, 0, len(data)))
+    # The most stuff bits possible, and remote frames
+    frames += [(0x000, bytes(8), 0, 8), (0x7FF, b"\xFF" * 8, 0, 8), (0x000, b"", 1, 0),
+               (0x7FF, b"", 1, 8)]
+    samples = await capture_can_tx(dut, load_fw("can_tx.asm"), [fifo_words(f) for f in frames],
+                                   limit=400_000)
+    check_frames(dut, samples, frames)
+
+
+@cocotb.test()
+async def test_can_tx_bit_rates(dut):
+    """The values listed in can_tx.asm for its one bit time constant."""
+    frame = (0x2AA, b"\x00\xFF\xA5", 0, 3)
+    for hold, bit_clocks in ((23, 60), (53, 120), (113, 240), (233, 480)):
+        program = assemble(can_tx_source(hold))
+        # The gap between frames can be 18 bits long: up to 5 equal CRC bits and the 13 after them.
+        samples = await capture_can_tx(dut, program, [fifo_words(frame)] * 2, quiet=20 * 480)
+        check_frames(dut, samples, [frame] * 2, bit_clocks)
+    assert assemble(can_tx_source(53)) == load_fw("can_tx.asm"), "BIT_CLOCKS is out of date"
+
+
+@cocotb.test()
+async def test_can_tx_waits_for_the_whole_frame(dut):
+    """A slow host must not stretch a bit: the frame starts after its last word."""
+    frame = (0x2AA, bytes(range(8)), 0, 8)
+    words = fifo_words(frame)
+    require(len(words) == 4, "wrong test frame")
+    host = await reset_dut(dut)
+    await setup_core(host, load_fw("can_tx.asm"))
+    await host.set_run(0x01)
+    await ClockCycles(dut.clk, 30)
+    samples = []
+    task = cocotb.start_soon(record(dut, samples, 8000, 120_000))
+    await ClockCycles(dut.clk, 2000)
+    for group in (words[:1], words[1:2], words[2:3]):
+        await host.push_tx_fifo(0, group)
+        await ClockCycles(dut.clk, 3000)
+        assert 0 not in samples, "frame started before all of its words had arrived"
+    await host.push_tx_fifo(0, words[3:])
+    await task
+    check_frames(dut, samples, [frame])
+
+
+@cocotb.test()
+async def test_can_tx_frame_queued_before_start(dut):
+    """The pin turns recessive within a few clocks of the start, and a frame that is already
+    waiting still leaves the bus recessive for 11 bit times."""
+    frame = (0x123, b"\x42", 0, 1)
+    host = await reset_dut(dut)
+    await setup_core(host, load_fw("can_tx.asm"))
+    await push_frames(host, [fifo_words(frame)])
+    samples = []
+    task = cocotb.start_soon(record(dut, samples, 8000, 120_000))
+    await ClockCycles(dut.clk, 10)
+    require(1 not in samples, "the core is already running")
+    await host.set_run(0x01)        # returns 11 clocks after the last bit of the command
+    require(samples[-1] == 1, "CAN_TX is still dominant after the start command")
+    await task
+    idle = runs_of(samples)[1][1]
+    dut._log.info(f"CAN_TX recessive for {idle} clocks before the first SOF")
+    assert idle >= can.IDLE_BITS * BIT_CLOCKS
+    check_frames(dut, samples, [frame])
+
+
+@cocotb.test()
+async def test_can_tx_on_uio_pin_is_never_dominant_before_the_first_frame(dut):
+    """On a uio pin with a pull-up, TXD is recessive from reset to the first SOF."""
+    pin, frame = 4, (0x2AA, b"\xA5", 0, 1)
+
+    def txd(dut):
+        driven = (int(dut.uio_oe.value) >> pin) & 1
+        return (int(dut.uio_out.value) >> pin) & 1 if driven else 1
+
+    host = await reset_dut(dut)
+    samples = []
+    task = cocotb.start_soon(record(dut, samples, 8000, 120_000, txd))
+    await setup_core(host, load_fw("can_tx.asm"), out_base=pin, oe_mask=1 << pin)
+    await host.set_run(0x01)
+    await ClockCycles(dut.clk, 6000)
+    assert 0 not in samples, "TXD was dominant before the first frame"
+    assert (int(dut.uio_oe.value) >> pin) & 1, "the firmware does not drive the uio pin"
+    await push_frames(host, [fifo_words(frame)])
+    await task
+    check_frames(dut, samples, [frame])

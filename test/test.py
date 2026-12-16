@@ -631,6 +631,10 @@ async def test_08_can_and_jtag(dut):
     stop_jtag = True
     await jtag_task
 
+    # can_tx.asm waits 11 recessive bit times, then sends at 120 clocks per bit (500 kbit/s).
+    # CRC_VAL is complete after the 16 bits and their stuff bits, and keeps its value.
+    await ClockCycles(dut.clk, (11 + can_nbits + can_nbits // 4) * 120)
+
     # Verify CAN hardware CRC-15 register matches reference!
     got_can_crc = await host.read_csr(0, CSR_MAP["CRC_VAL"])
     assert got_can_crc == exp_can_crc, f"CAN CRC-15 mismatch: 0x{got_can_crc:04X} != 0x{exp_can_crc:04X}"
