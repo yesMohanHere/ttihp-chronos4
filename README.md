@@ -10,7 +10,7 @@ No protocol is fixed in silicon. Two independent 32-bit VLIW cores run firmware 
 
 - **Two cores**, each with its own 256-instruction SRAM. One instruction can do a main operation, drive up to 4 side-set pins, step the CRC and bit-stuffer, and then wait 0 to 31 cycles.
 - **Hardware loops** with no extra cycle on the jump back, and a 2-deep call stack.
-- **Protocol helpers in each core:** a programmable CRC/LFSR (1 to 32 bits), a bit-stuffing monitor, a fractional 16-bit NCO, edge waits with timeout, and 4-word TX and RX FIFOs.
+- **Protocol helpers in each core:** a programmable CRC/LFSR (1 to 32 bits), a bit-stuffing monitor, a fractional 24-bit NCO, edge waits with timeout, and 4-word TX and RX FIFOs.
 - **Shared 2 KB SRAM and mailboxes** between the cores and the host.
 - **Pin crossbar** for 20 protocol pins, with open-drain and differential output modes.
 - **Triggered logic-analyzer trace**, up to 512 samples.
@@ -19,27 +19,28 @@ No protocol is fixed in silicon. Two independent 32-bit VLIW cores run firmware 
 
 | Check | Result |
 |---|---|
-| Maximum clock after layout | 35.4 MHz slow corner, **56.8 MHz typical**, 87.2 MHz fast |
+| Maximum clock between registers after layout | 35.4 MHz slow corner, **56.8 MHz typical**, 87.2 MHz fast |
 | Setup and hold at the 32 ns target | No violations at any of the three corners |
 | DRC, LVS, Tiny Tapeout precheck | Clean |
 | Electrical warnings that remain | 292 max-slew, 31 max-capacitance, 16 max-fanout |
-| RTL and gate-level simulation | 10 of 10 tests pass on each |
+| Main tests, RTL and gate-level simulation | 10 of 10 pass on each |
+| Defect and pin-level firmware tests, RTL simulation | All pass, except one test that marks a known trace defect |
 | Formal proofs | 4 of 4 pass: FIFO, pin crossbar, shared bus, CRC/stuffer. The cores are not formally verified. |
 
-The protocol tests run at 60 MHz in simulation. The current layout does not reach 60 MHz at the typical corner. Known defects in the RTL and firmware are listed in [Known Limitations](docs/ARCHITECTURE.md#9-known-limitations).
+**The layout and gate-level results are for commit `1a05849`.** The RTL has changed since then and has not been laid out yet. The protocol tests run at 60 MHz in simulation, which that layout does not reach at the typical corner. Known defects in the RTL and firmware are listed in [Known Limitations](docs/ARCHITECTURE.md#9-known-limitations).
 
 ## Firmware
 
-Programs are in [`firmware/`](firmware/) and are assembled with [`tools/chronos_asm.py`](tools/chronos_asm.py).
+Programs are in [`firmware/`](firmware/) and are assembled with [`tools/chronos_asm.py`](tools/chronos_asm.py). The assembler can also prove the cycle count of a timed section, see [timing contracts](docs/ARCHITECTURE.md#timing-contracts).
 
 | Protocol | Files | Instructions | What works today |
 |---|---|---|---|
-| UART | [`uart_tx`](firmware/uart_tx.asm), [`uart_rx`](firmware/uart_rx.asm) | 11 / 10 | Tested at 1.5 Mbaud |
-| SPI master | [`spi_master`](firmware/spi_master.asm) | 8 | Mode 0, one byte per chip select, 10 MHz |
-| I2C controller | [`i2c_controller`](firmware/i2c_controller.asm) | 27 | Single-byte write with clock stretching, about 2 MHz |
-| USB low speed | [`usb_ls_tx`](firmware/usb_ls_tx.asm), [`usb_ls_rx`](firmware/usb_ls_rx.asm) | 66 / 50 | Loopback at 1.5 Mbps. Some transmitted bits are too long. |
-| 10BASE-T | [`eth10b_tx`](firmware/eth10b_tx.asm), [`eth10b_rx`](firmware/eth10b_rx.asm) | 35 / 22 | Loopback at 10 Mbps. One preamble interval is too long. |
-| CAN transmit | [`can_tx`](firmware/can_tx.asm) | 21 | Bit-stuffing and CRC-15 demonstration, not a conforming frame |
+| UART | [`uart_tx`](firmware/uart_tx.asm), [`uart_rx`](firmware/uart_rx.asm) | 24 / 29 | 9600 baud to 2 Mbaud |
+| SPI master | [`spi_master`](firmware/spi_master.asm) | 58 | Modes 0 to 3, full duplex, frames of any length, 10 MHz (up to 15 MHz) |
+| I2C controller | [`i2c_controller`](firmware/i2c_controller.asm) | 102 | 100 and 400 kHz, multi-byte reads and writes, repeated START, clock stretching |
+| USB low speed | [`usb_ls_tx`](firmware/usb_ls_tx.asm), [`usb_ls_rx`](firmware/usb_ls_rx.asm) | 38 / 50 | Data packets at 1.5 Mbps. The receiver needs a sender within about 0.25% of its own clock. |
+| 10BASE-T | [`eth10b_tx`](firmware/eth10b_tx.asm), [`eth10b_rx`](firmware/eth10b_rx.asm) | 29 / 22 | Frames at 10 Mbps. The receiver tolerates ±5 ns of jitter. |
+| CAN transmit | [`can_tx`](firmware/can_tx.asm) | 73 | Standard-identifier frames with 0 to 8 data bytes, 125 kbit/s to 1 Mbit/s |
 | JTAG | [`jtag_master`](firmware/jtag_master.asm) | 16 | Shifts up to 32 bits |
 | Bridge and trace | [`bridge_and_trace`](firmware/bridge_and_trace.asm) | 17 | UART to SRAM log to second core, with a triggered trace |
 
@@ -51,8 +52,14 @@ You need Verilator, Icarus Verilog, SymbiYosys with `bitwuzla`, and the Python p
 # Assemble a program
 python3 tools/chronos_asm.py firmware/eth10b_tx.asm
 
-# Run the 10 simulation tests
+# Run the default simulation tests
 make -C test
+
+# Run the pin-level tests of one protocol (can, eth, i2c, jtag, spi, uart, usb)
+make -C test COCOTB_TEST_MODULES=test_fw_can
+
+# Run the assembler tests
+python3 -m pytest test/unit
 
 # Run the formal proofs (from a local disk, not a network share)
 cd formal

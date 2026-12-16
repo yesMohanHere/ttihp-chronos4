@@ -1,12 +1,12 @@
 # CHRONOS: Dual-Core Cycle-Exact VLIW Protocol Emulator ASIC
 
 **Target process:** IHP 130nm SG13CMOS5L via Tiny Tapeout (`8x4` tiles, `1724.16 µm × 710.64 µm` = `1.225 mm²`)  
-**Post-layout clock limits (STA, `CLOCK_PERIOD = 32 ns`):** `35.4 MHz` at `slow_1p08V_125C`, `56.8 MHz` at `typ_1p20V_25C`, `87.2 MHz` at `fast_1p32V_m40C`  
+**Post-layout clock limits between registers (commit `1a05849`, STA, `CLOCK_PERIOD = 32 ns`):** `35.4 MHz` at `slow_1p08V_125C`, `56.8 MHz` at `typ_1p20V_25C`, `87.2 MHz` at `fast_1p32V_m40C`  
 **Top module:** `tt_um_chronos4`
 
 This document describes the chip as it is in this repository. Behaviour that differs from what a programmer would expect is listed in [section 9](#9-known-limitations).
 
-> **Clock note.** Protocol timing in this document and in the tests is quoted at `60 MHz`. The current layout does not reach 60 MHz at the typical corner (`56.8 MHz`), so those rates are simulation results, not sign-off results. `info.yaml` declares `30 MHz`.
+> **Clock note.** Protocol timing in this document and in the tests is quoted at `60 MHz`. The last published layout (commit `1a05849`) does not reach 60 MHz at the typical corner, and the RTL described here has not been laid out yet, so those rates are simulation results, not sign-off results. `info.yaml` declares `30 MHz`.
 
 ---
 
@@ -16,7 +16,7 @@ CHRONOS is a reprogrammable protocol emulator. No protocol is fixed in silicon: 
 
 1. **Hardware loop, per-instruction delay and parallel side-set.** One instruction can do its main operation, drive up to 4 side-set pins, step the CRC and bit-stuffer, and then wait 0 to 31 cycles.
 2. **Programmable CRC/LFSR and bit-stuffing monitor** (per core). Any CRC width from 1 to 32 bits, and a run-length detector for "ones only" (USB, HDLC) or "identical bits" (CAN).
-3. **Edge waits with timeout, and a 16-bit fractional NCO** that can snap its phase to a received edge.
+3. **Edge waits with timeout, and a 24-bit fractional NCO** that can snap its phase to a received edge.
 4. **4 KB of hard SRAM in 3 macros:** two `RM_IHPSG13_1P_256x32_c2_bm_bist` for instructions and one `RM_IHPSG13_1P_512x32_c2_bm_bist` shared by packets, descriptors and trace.
 5. **Triggered logic-analyzer trace** into the shared SRAM, up to 512 samples (see section 7 for its limits).
 
@@ -95,7 +95,7 @@ The SRAMs take `0.179 mm²` (14.6% of the die). Area, routing and power results 
   - `VIN[7:0]`   = `uio_in[7:0]` (8 bidirectional inputs)
   - `VIN[12:8]`  = `ui_in[7:3]` (5 dedicated protocol inputs)
   - `VIN[15:13]` = `ui_in[2:0]` (host pins readable for debug/loopback)
-  - Per-pin 2-FF synchronizer enable (`SYNC_EN[15:0]`, default `16'hFFFF`). With the bit cleared, the core sees the **raw, unsynchronized pin**, so use it only for signals that are synchronous to `clk`.
+  - Per-pin 2-FF synchronizer enable (`SYNC_EN[15:0]`, default `16'hFFFF`). A core sees a pin change after 2 clock edges with the bit set, and after 1 edge with it cleared. With the bit cleared there is no protection against metastability, so use that only for signals that are synchronous to `clk`.
   - Edge detectors generate `VIN_RISE[15:0]` and `VIN_FALL[15:0]` every clock cycle.
 - **Output Bus `VOUT[14:0]`:**
   - `VOUT[7:0]`  = `uio_out[7:0]`
@@ -128,7 +128,7 @@ Each core has two stages, `IF` and `EX`. The instruction SRAM is read in `IF`, i
 1. **Sequential execution:** 1 cycle per instruction, plus `DELAY` extra cycles (1 to 32 cycles in total).
 2. **Taken branches** cost 2 cycles: one to execute and one to refill. Branches that are not taken cost 1 cycle.
 3. **A taken branch ignores its `DELAY` field.** `DELAY` applies only when the branch is not taken. `JMP`, `CALL` and `RET` are always taken, so a delay on them has no effect.
-4. **Hardware loop:** one level, with an 8-bit start and end address and a 14-bit count. Returning from the loop end to the loop start costs no extra cycle. A count of 0 or 1 runs the body once. See section 9 for patterns that do not loop correctly.
+4. **Hardware loop:** one level, with an 8-bit start and end address and a 14-bit count. Returning from the loop end to the loop start costs no extra cycle. A count of 0 or 1 runs the body once. The count changes each time the instruction at the loop end completes without a taken branch, however long it stalls. A taken branch at the loop end goes to its target and leaves the count alone. A branch out of the loop leaves the loop armed. A new `LOOP` replaces the old one completely. `CALL` must not be the last instruction of a loop, because it returns past the loop.
 5. **Stalls:** `WAIT_*`, blocking FIFO operations and shared-bus accesses hold `EX` until they complete; `DELAY` starts after that. An uncontended `STW` takes 1 cycle and an uncontended `LDW` takes 2.
 
 ---
@@ -159,7 +159,7 @@ Four 32-bit registers, `R0` to `R3`, encoded as `00` to `11`. By convention, fir
 
 | `OP` | Group | `SUB` and operation | Flags and notes |
 |---|---|---|---|
-| `0x0` | **SYS** | `0` `NOP`<br>`1` `HALT`<br>`2` `EV_SET imm8`, `3` `EV_CLR imm8`<br>`4` `TRIG_TRACE imm8`<br>`5` `CRC_RST`, `6` `STUFF_RST`<br>`7` `PHASE_RST imm8`, `8` `PHASE_SNAP` | `HALT` stops the core until the host clears its `run_en` bit.<br>`TRIG_TRACE` starts a capture with tag `imm8`, but only if the trace engine is armed.<br>`PHASE_RST` sets the NCO to `{imm8, 8'h00}`; `PHASE_SNAP` sets it to `16'h8000`. |
+| `0x0` | **SYS** | `0` `NOP`<br>`1` `HALT`<br>`2` `EV_SET imm8`, `3` `EV_CLR imm8`<br>`4` `TRIG_TRACE imm8`<br>`5` `CRC_RST`, `6` `STUFF_RST`<br>`7` `PHASE_RST imm8`, `8` `PHASE_SNAP` | `HALT` stops the core until the host clears its `run_en` bit.<br>`TRIG_TRACE` starts a capture with tag `imm8`, but only if the trace engine is armed.<br>`PHASE_RST` sets the upper 16 bits of the NCO to `{imm8, 8'h00}`, `PHASE_SNAP` sets them to `16'h8000`. Both clear the fraction below. |
 | `0x1` | **MOV** | `0` `MOVI RD, imm8` (zero-extended)<br>`1`, `2`, `3` write `imm8` to `RD[15:8]`, `RD[23:16]`, `RD[31:24]`<br>`4` `MOV RD, RS`<br>`5` `MOV_CRC RD`<br>`6` `MOV_BITREV RD, RS`<br>`7` `MOV_STATUS RD` | `0` and `4` to `7` set `Z`. The byte writes leave the other bytes and the flags alone. |
 | `0x2` | **ALU** | `0` `ADD`, `1` `SUB`, `2` `AND`, `3` `OR`, `4` `XOR`, `5` `SHL`, `6` `SHR` (logical), `7` `NOT` (`RD <= ~RS`), `8` `CMP`, `9` `EQ_MASK` | All set `Z`. `ADD`, `SUB` and `CMP` set `C` (carry or borrow). `CMP` and `EQ_MASK` do not write `RD`. Shifts use `RS[4:0]`. |
 | `0x3` | **ALUI** | `0` to `6` as above with zero-extended `imm8`, `7` `CMPI` | Same flag rules. |
@@ -171,10 +171,26 @@ Four 32-bit registers, `R0` to `R3`, encoded as `00` to `11`. By convention, fir
 | `0x9` | **BRANCH** | `0` `JMP`, `1` `JZ`, `2` `JNZ`, `3` `JC`, `4` `JNC`<br>`5` `JPIN1 RS`, `6` `JPIN0 RS`: the 2-bit `RS` *field* is the pin offset from `IN_BASE`<br>`7` `JSTUFF`, `8` `JTMO`, `9` `JTX_EMPTY`, `A` `JRX_FULL`, `B` `JRX_NEMPTY`<br>`C` `DJNZ RD`: decrement, jump if the result is not 0<br>`D` `JEV RS`: the `RS` field selects `EV[0..3]`<br>`E` `CALL`, `F` `RET` | `DJNZ` sets `Z`. The call stack is 2 deep. |
 | `0xA` | **LOOP** | `0` `LOOP_R2`, `1` `LOOP_REG RS`: 14-bit count from the register<br>`2` `LOOP_IMM`: count = `{RD, RS} + 1` (1 to 16)<br>`3` `LOOP_32`, `4` `LOOP_8`, `5` `LOOP_INF`<br>`F` `LOOP_CANCEL` | The body runs from the next instruction to address `imm8`. |
 | `0xB` | **FIFO** | `0` `PULL_BLK RD`, `1` `PULL_NBLK RD`<br>`2` `PUSH_BLK RS`, `3` `PUSH_NBLK RS`<br>`4` `FIFO_FLUSH` | `PULL_BLK` sets `Z` if the word is 0. An empty `PULL_NBLK` copies `R2` and sets `Z`. `PUSH_NBLK` sets `C` if the FIFO was full. |
-| `0xC` | **SHMEM** | `0` `LDW RD, [RS + imm8]`, `1` `STW`<br>`2` `LDW_POST RD, [RS++]`, `3` `STW_POST`<br>`4` `LDB RD, [RS + imm8]`, `5` `STB` | `LDW` and `STW` use word addresses. `LDB` and `STB` use **byte** addresses: `RS + imm8`, with bits `[1:0]` selecting the byte. Loads set `Z`. `6` to `F` are reserved and must not be used (section 9). |
+| `0xC` | **SHMEM** | `0` `LDW RD, [RS + imm8]`, `1` `STW`<br>`2` `LDW_POST RD, [RS++]`, `3` `STW_POST`<br>`4` `LDB RD, [RS + imm8]`, `5` `STB` | `LDW` and `STW` use word addresses. `LDB` and `STB` use **byte** addresses: `RS + imm8`, with bits `[1:0]` selecting the byte. Loads set `Z`. `6` to `F` are reserved and do nothing. |
 | `0xD` | **CSR** | `0` `CSRW imm8, RS`<br>`1` `CSRR RD, imm8`<br>`2` `CSRWI`: CSR number in `{RD, RS}`, 8-bit value in `imm8` | |
 | `0xE` | **BIT** | `0` `CRC_FEED RS` (bit 0)<br>`1` `BIT_TEST RD, n`, `2` `BIT_SET`, `3` `BIT_CLR`<br>`4` `STUFF_FEED RS` (bit 0)<br>`5` `ADD_DELAY RS`: wait `RS[11:0] + DELAY` cycles | `BIT_TEST` sets `Z` if the bit is 0. |
 | `0xF` | **EBREAK** | Any | Halts the core, like `HALT`. There is no host interrupt. |
+
+### Timing contracts
+
+A program can state how long a section must take, and the assembler checks every path through it:
+
+```
+    loop_8 bit_end
+    .bit 6              // the next instruction starts an interval of exactly 6 cycles
+    shout_lsb r0, 0 [2]
+bit_end:
+    nop [2]
+    .endbit             // the next instruction ends the last interval
+    out_pin 0, 1
+```
+
+Assembly stops with the offending path if any path has a different length, or if a length cannot be known. `.bit N if_ready` states the assumption that FIFO and bus accesses do not stall, and is reported as conditional, not as proven. Waits for edges and NCO ticks have no fixed length, so code paced by them, such as the UART, cannot carry a contract. The rules are at the top of `tools/chronos_asm.py`.
 
 ---
 
@@ -185,8 +201,8 @@ Four 32-bit registers, `R0` to `R3`, encoded as `00` to `11`. By convention, fir
 | `0x0` | `PIN_CFG` | 29b | `[3:0]` `IN_BASE`, `[7:4]` `OUT_BASE`, `[11:8]` `SIDE_BASE`, `[14:12]` `SIDE_WIDTH`, `[15]` `SIDE_IS_OE`, `[16]` `SIDE_DIFF`, `[17]` `AUTO_SNAP`, `[18]` `NRZI_INV`, `[23:19]` `OSR_THRESH` (0 = 32), `[28:24]` `ISR_THRESH` (0 = 32) |
 | `0x1` | `OUT_MASK` | 15b | Output pins this core may drive |
 | `0x2` | `OE_MASK` | 8b | Output enables this core may drive |
-| `0x3` | `PHASE_INC` | 16b | NCO step: `f_tick = f_clk × PHASE_INC / 65536` |
-| `0x4` | `WAIT_TMO` | 12b | Timeout in cycles for `WAIT_*` with timeout (0 = disabled) |
+| `0x3` | `PHASE_INC` | 24b | NCO step: `f_tick = f_clk × (PHASE_INC[15:0] + PHASE_INC[23:16] / 256) / 65536`. With `[23:16] = 0` it is a plain 16-bit step. |
+| `0x4` | `WAIT_TMO` | 12b | Timeout in cycles for `WAIT_*` with timeout (0 = disabled). The UART firmware uses it as the number of NCO ticks per bit. |
 | `0x5` | `CRC_POLY` | 32b | CRC polynomial, normal or reflected to match `CRC_CFG[0]` |
 | `0x6` | `CRC_INIT` | 1b | Any non-zero value selects all ones, 0 selects all zeros |
 | `0x7` | `CRC_XOR` | 1b | Any non-zero value inverts the final CRC |
@@ -202,12 +218,12 @@ Four 32-bit registers, `R0` to `R3`, encoded as `00` to `11`. By convention, fir
 | Word address | Target | Description |
 |---|---|---|
 | `0x000..0x1FF` | Shared SRAM | 512 × 32 bits |
-| `0x200..0x201` | Core 0 and 1 TX FIFO | A write pushes one word. This is also the cross-core mailbox. |
+| `0x200..0x201` | Core 0 and 1 TX FIFO | A write pushes one word. This is also the cross-core mailbox. A core that writes to a full mailbox stalls until there is room. A host write to a full mailbox is dropped, so the host must check the level first. |
 | `0x204..0x205` | Core 0 and 1 RX FIFO | A read pops one word |
 | `0x208` | FIFO status | `{16'b0, core1[7:0], core0[7:0]}`, each byte `{tx_full, tx_empty, tx_level[1:0], rx_full, rx_empty, rx_level[1:0]}` |
 | `0x209` | Global events | 8-bit register `EV[7:0]` |
 | `0x20A` | Control | Write: `[3:0]` `run_en`, `[7:4]` core reset pulse. Read: `[3:0]` `run_en`, `[7:4]` halted. Only bits for cores 0 and 1 have an effect. |
-| `0x20B` | `SYNC_EN` | Input synchronizer enable per pin |
+| `0x20B` | `SYNC_EN` | Input synchronizer enable per pin (see section 3) |
 | `0x20C` | `TRACE_CTRL` | `[0]` arm, `[1]` active, `[2]` done, `[3]` sample only on input edges, `[12:4]` write pointer, `[21:13]` base address, `[31:24]` tag |
 | `0x20D` | `CYCLE_CNT` | Free-running 32-bit cycle counter |
 
@@ -226,7 +242,7 @@ SPI mode 0, MSB first, active-low `HOST_CS_N`. `HOST_SCLK` is sampled by `clk`, 
 | `0x01` | `[0x01][core][addr][word]...` | Write instruction memory, address auto-increments |
 | `0x02` | `[0x02][core][addr][dummy][word]...` | Read instruction memory |
 | `0x03` | `[0x03][addr_hi][addr_lo][word]...` | Write shared bus. The address increments for the SRAM and stays fixed at `0x200` and above. |
-| `0x04` | `[0x04][addr_hi][addr_lo][dummy][word]...` | Read shared bus. The address always increments (see section 9). |
+| `0x04` | `[0x04][addr_hi][addr_lo][dummy][word]...` | Read shared bus. The address increments for the SRAM. At `0x200` and above, each frame reads exactly one word, and further bytes repeat it. |
 | `0x05` | `[0x05][core][csr][word]` | Write a core CSR |
 | `0x06` | `[0x06][core][csr][dummy][word]` | Read a core CSR |
 | `0x07` | `[0x07][dummy][word]` | Status: `{cycle[7:0], trace[7:0], ev[7:0], halted[3:0], run_en[3:0]}` |
@@ -240,24 +256,34 @@ Access instruction memory only while the core is stopped. Loading all 256 instru
 
 These were found by simulation, or read directly from the RTL or firmware.
 
-**Core**
-- A branch *to* the loop-end instruction leaves the loop early.
-- A taken branch just before the loop end uses up one loop iteration.
-- A one-instruction loop runs only once if the `LOOP` instruction itself has a delay.
-- Reserved `SHMEM` sub-operations hang the core. The host can recover it with a core reset.
+**Core and mailbox**
+- A stalled mailbox write waits for ever if nobody makes room: two cores that each write to the other's full mailbox, a core that writes to its own full mailbox, or a receiver that has halted or never reads. These are firmware errors. The host can recover with a core reset. Other cores and the host can still use the bus meanwhile.
+- `CALL` as the last instruction of a loop returns past the loop. The assembler rejects it.
 
-**Shared bus and trace**
-- A write to a full FIFO mailbox is dropped without a stall or an error. Check the level first.
-- A host read of one word also prefetches the next address. Reading core 0's RX FIFO (`0x204`) can therefore discard a word from core 1's RX FIFO (`0x205`). Read core 0 only when core 1's FIFO is empty, or read both together.
+**Trace**
 - In continuous mode the trace engine owns the shared bus for the whole capture. Any core that accesses the bus stalls until it ends, so tracing can change the timing of what it records.
 
 **Supplied firmware**
 
 | Firmware | Limitation |
 |---|---|
-| UART | With the 16-bit NCO at 60 MHz, 9600 baud is off by 4.6% |
-| SPI | Mode 0 only. Chip select is released after every byte. |
-| I2C | Write only, no repeated START, and the clock runs at about 2 MHz |
-| USB low speed TX | Some bit intervals are up to 5 cycles long (nominal 40), and the output enable is not driven |
-| 10BASE-T TX | The preamble contains one 12-cycle interval where 6 is expected |
-| CAN TX | The CRC field is not stuffed, stuffed bits are not counted in the next run, bit times are uneven, and end-of-frame is too short. Not a conforming frame. |
+| UART | Above about 1 Mbaud the transmitted start bit is 1 or 2 clocks too long (5% of a bit at 1.5 Mbaud) |
+| SPI | Master only |
+| I2C | Single controller only: no arbitration and no bus-busy check. Every message needs at least one data byte. |
+| USB low speed | Data packets only, no token or handshake packets. The receiver does not resynchronize within a packet: it received 79 of 80 packets with 8 data bytes at ±0.25% clock offset, 29 of 80 at ±0.5%, and almost none at the ±1.5% that the standard allows. |
+| 10BASE-T RX | With ±5 ns of edge jitter no frame is lost. With ±15 ns it received 9 of 40 frames, and none at ±100 ppm clock offset. |
+| CAN TX | Transmit only: no arbitration, acknowledge check or error frames. On a `uo` pin, TXD is dominant from reset until the firmware starts, so use a `uio` pin with a pull-up. |
+| JTAG | Shifts bits only. It has no knowledge of the TAP states. |
+
+**Differences on the earlier version `1a05849`**
+
+The published layout is of commit `1a05849`. Its RTL differs from this document in these points. `chronos_asm.py --fallback` rejects programs that depend on the first four.
+- A branch *to* the loop-end instruction leaves the loop early.
+- A taken branch just before the loop end uses up one loop iteration.
+- A one-instruction loop runs only once if the `LOOP` instruction itself has a delay.
+- After a `LOOP_INF`, a later counted loop with a body of 1 or 2 instructions and no delay never ends. Only a core reset clears this, so reset a core before you load new firmware.
+- Reserved `SHMEM` sub-operations hang the core.
+- A core's write to a full mailbox is dropped.
+- A host read of core 0's RX FIFO (`0x204`) can also discard a word from core 1's RX FIFO (`0x205`).
+- With its `SYNC_EN` bit cleared, a pin reaches the core without any flip-flop.
+- The NCO has 16 bits. `PHASE_INC[23:16]` does not exist.

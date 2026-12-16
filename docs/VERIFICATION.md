@@ -2,7 +2,7 @@
 
 This document states what has been checked on `tt_um_chronos4`, how, and what has not. Known defects are listed in [ARCHITECTURE.md, section 9](ARCHITECTURE.md#9-known-limitations).
 
-Physical numbers come from the `gds` GitHub Actions run `49480640421` on commit `1a05849`. The run page keeps the full log and the metrics file.
+**The physical results in section 5 and the gate-level result are for an earlier RTL, commit `1a05849`.** The RTL has changed since then and has not been laid out yet. The numbers come from the `gds` GitHub Actions run `49480640421`. The run page keeps the full log and the metrics file.
 
 ---
 
@@ -14,10 +14,13 @@ Physical numbers come from the `gds` GitHub Actions run `49480640421` on commit 
 | Formal | SymbiYosys with `bitwuzla` | `fifo_sync`, `pin_crossbar`, `shared_bus_trace`, `crc_stuffer`. **The cores and the host SPI are not formally verified.** | 4 of 4 proofs pass |
 | Random programs | `tools/golden_sim.py` against RTL | 6 fixed seeds, one core at a time | 6 of 6 match |
 | Protocol simulation | cocotb 2.1, Icarus Verilog, IHP SRAM models | 10 tests at 60 MHz | 10 of 10 pass |
-| Gate-level simulation | Same tests on the post-layout netlist | Functional only: no back-annotated delays. The random test runs 2 programs instead of 6. | 10 of 10 pass |
-| Layout | LibreLane, KLayout, Netgen, Tiny Tapeout precheck | DRC, LVS, routing, static timing | See section 4 |
+| RTL defect tests | cocotb | Loops, mailbox, host FIFO reads, reserved instructions, NCO, trace | 24 tests. All pass, but one is marked as an expected failure: tracing stalls the cores. |
+| Firmware at the pins | cocotb with independent decoders (section 4) | All 7 protocols, 73 tests | 73 of 73 pass |
+| Assembler | pytest, and random programs against RTL | Cycle counts and timing contracts | 133 of 133 cases pass |
+| Gate-level simulation | The 10 protocol tests on the post-layout netlist | Functional only: no back-annotated delays. The random test runs 2 programs instead of 6. | 10 of 10 pass |
+| Layout | LibreLane, KLayout, Netgen, Tiny Tapeout precheck | DRC, LVS, routing, static timing | See section 5 |
 
-A passing test shows that the tested path works. Several of these tests connect CHRONOS firmware to CHRONOS firmware, so a timing error that both ends tolerate is not caught. The firmware limitations in section 9 of the architecture document were found by looking at the pins directly.
+A passing test shows that the tested path works. Several of these tests connect CHRONOS firmware to CHRONOS firmware, so a timing error that both ends tolerate is not caught. The tests in section 4 exist for that reason.
 
 ---
 
@@ -51,11 +54,31 @@ Every test loads its program through the host SPI pins, as a real host would, an
 | `test_09_multicore_bridge_and_logic_analyzer` | UART received by core 1, logged to SRAM and forwarded to core 0, with a trace triggered by byte `0xA5` | Logged bytes, trace done, tag, and at least one non-zero word among the first 8 samples. The trace base is `0x100`, so it captures **256 samples**. |
 | `test_10_differential_isa_fuzz` | 6 random programs of about 35 operations | Final results match the Python model. Programs contain no branches inside loops, and cycle counts are not compared. |
 
-Not covered by these tests: SPI modes 1 to 3, SPI or I2C target operation, I2C reads and repeated START, UART at low baud rates, clock offset or jitter on the receivers, and a full 512-sample trace.
+Not covered by any test here: SPI or I2C target operation, and a full 512-sample trace.
 
 ---
 
-## 4. Physical Results
+## 4. Firmware Checked at the Pins (`test/test_fw_*.py`)
+
+Each protocol has a decoder in `test/pinmon/` that is written from the protocol's specification and knows nothing about the firmware. It reads the pins, checks the bits and the timing, and is itself tested against correct and deliberately corrupted waveforms.
+
+| Module | Tests | What the firmware is checked for |
+|---|---|---|
+| `test_fw_can` | 20 | Stuffing including the CRC field, equal bit times, end of frame, 0 to 8 data bytes, 125 kbit/s to 1 Mbit/s |
+| `test_fw_eth` | 11 | Preamble, Manchester timing, CRC, gap between frames, receiver at ±5 ns of jitter |
+| `test_fw_usb` | 13 | Exactly 40 clocks per bit, stuffing, CRC, end of packet, output enable |
+| `test_fw_i2c` | 11 | I2C timing limits at 100 and 400 kHz, reads, writes, repeated START, ACK and NACK, clock stretching |
+| `test_fw_spi` | 6 | Modes 0 to 3, chip select across bytes, stable data at the sampling edge, receive path |
+| `test_fw_uart` | 10 | 9600 baud to 2 Mbaud, receiver with a sender 4% fast or slow |
+| `test_fw_jtag` | 2 | TDI and TMS stable while TCK is high, TDO from a target that changes it on the falling edge |
+
+The counts include the tests of the decoders themselves.
+
+Receivers were also measured at larger clock offsets and jitter. Results that fall short of a standard are in [ARCHITECTURE.md, section 9](ARCHITECTURE.md#9-known-limitations).
+
+---
+
+## 5. Physical Results (commit `1a05849`)
 
 ### Timing (static timing analysis, `CLOCK_PERIOD = 32 ns`)
 
@@ -64,6 +87,8 @@ Not covered by these tests: SPI modes 1 to 3, SPI or I2C target operation, I2C r
 | `nom_slow_1p08V_125C` | 35.40 MHz | 1.29 ns | 0.71 ns |
 | `nom_typ_1p20V_25C` | 56.85 MHz | 10.48 ns | 0.35 ns |
 | `nom_fast_1p32V_m40C` | 87.24 MHz | 15.87 ns | 0.14 ns |
+
+The maximum clock covers paths between registers only. The setup slack also covers paths from the input pins, which are slower.
 
 There are no setup or hold violations at 32 ns (31.25 MHz). **60 MHz is not met at the typical or slow corner.**
 
@@ -101,6 +126,6 @@ The layout can be viewed at [yesmohanhere.github.io/ttihp-chronos4](https://yesm
 
 ---
 
-## 5. Use of AI Tools
+## 6. Use of AI Tools
 
 AI assistants were used for architecture exploration, RTL, firmware, the assembler, tests and documentation. Their output was checked with the tools listed in section 1. Those checks have limits, which this document states, and later reviews did find defects that the original tests had missed.
