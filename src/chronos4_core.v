@@ -7,7 +7,7 @@
 //   - 4-deep hardware call/return stack
 //   - Parallel VLIW Side-Set (up to 4 pins, VOUT or VOE or Differential/SE0)
 //   - Parallel AUX trigger (CRC-32/16/15/8/5 + Bit-Stuffer + Event pulse)
-//   - Fractional 16-bit NCO phase timer with optional edge phase-snap
+//   - Fractional 24-bit NCO phase timer with optional edge phase-snap
 //   - Edge-triggered WAIT with configurable timeout (for EOP / idle / break)
 //   - 4x32 TX FIFO & 4x32 RX FIFO with optional Auto-Pull / Auto-Push
 
@@ -94,7 +94,7 @@ module chronos4_core #(
 
     // CSRs
     reg [28:0] csr_pin_cfg;
-    reg [15:0] csr_phase_inc;
+    reg [23:0] csr_phase_inc;   // {extra fraction [23:16], increment [15:0]}, see below
     reg [11:0] csr_wait_tmo;
     reg [31:0] csr_crc_poly;
     reg        csr_crc_init_ones;
@@ -141,9 +141,17 @@ module chronos4_core #(
     reg        bus_rd_is_byte;
     reg [1:0]  bus_rd_byte_off;
 
-    // Fractional NCO Phase Accumulator
+    // Fractional NCO Phase Accumulator (24 bits: phase_acc and, below it, phase_frac)
+    // f_tick = f_clk * (PHASE_INC[15:0] + PHASE_INC[23:16] / 256) / 65536
+    // PHASE_INC[15:0] has the weight it had with the 16-bit accumulator, so a value below 0x10000
+    // gives exactly the same ticks. PHASE_INC[23:16] adds finer steps below it. Example for
+    // 9600 baud at 60 MHz: 10.486 = 10 + 124/256, so PHASE_INC = 0x7C000A.
+    // The carry out of phase_frac is registered and counts one cycle later. This keeps the 8
+    // extra bits out of the path from phase_tick to ex_fire and does not change the mean rate.
     reg [15:0] phase_acc;
-    wire [16:0] phase_sum = {1'b0, phase_acc} + {1'b0, csr_phase_inc};
+    reg [7:0]  phase_frac;
+    reg        phase_frac_c;
+    wire [16:0] phase_sum = {1'b0, phase_acc} + {1'b0, csr_phase_inc[15:0]} + {16'd0, phase_frac_c};
     wire        phase_tick = phase_sum[16];
 
     // ========================================================================
@@ -587,7 +595,7 @@ module chronos4_core #(
     assign csr_view[32*`CSR_PIN_CFG     +: 32] = {3'b0, csr_pin_cfg};
     assign csr_view[32*`CSR_OUT_MASK    +: 32] = {17'b0, core_out_mask};
     assign csr_view[32*`CSR_OE_MASK     +: 32] = {24'b0, core_oe_mask};
-    assign csr_view[32*`CSR_PHASE_INC   +: 32] = {16'b0, csr_phase_inc};
+    assign csr_view[32*`CSR_PHASE_INC   +: 32] = {8'b0, csr_phase_inc};
     assign csr_view[32*`CSR_WAIT_TMO    +: 32] = {20'b0, csr_wait_tmo};
     assign csr_view[32*`CSR_CRC_POLY    +: 32] = csr_crc_poly;
     assign csr_view[32*`CSR_CRC_INIT    +: 32] = {32{csr_crc_init_ones}};
@@ -882,7 +890,7 @@ module chronos4_core #(
             core_oe_mask    <= 8'h0;
             core_out        <= 15'h0;
             core_oe         <= 8'h0;
-            csr_phase_inc     <= 16'h0;
+            csr_phase_inc     <= 24'h0;
             csr_wait_tmo      <= 12'h0;
             csr_crc_poly      <= 32'hEDB8_8320;
             csr_crc_init_ones <= 1'b1;
@@ -913,6 +921,8 @@ module chronos4_core #(
             bus_rd_is_byte  <= 1'b0;
             bus_rd_byte_off <= 2'd0;
             phase_acc       <= 16'h0;
+            phase_frac      <= 8'h0;
+            phase_frac_c    <= 1'b0;
         end else begin
             // Clear self-halt whenever host turns run_en off
             if (!run_en) begin
@@ -929,6 +939,7 @@ module chronos4_core #(
             // Fractional NCO ticks continuously while running
             if (running) begin
                 phase_acc <= phase_sum[15:0];
+                {phase_frac_c, phase_frac} <= {1'b0, phase_frac} + {1'b0, csr_phase_inc[23:16]};
             end
 
             // Delay countdown
@@ -1016,8 +1027,8 @@ module chronos4_core #(
                     `OP_SYS: begin
                         case (sub)
                             `SYS_HALT:       halted_reg <= 1'b1;
-                            `SYS_PHASE_RST:  phase_acc  <= {imm8, 8'h00};
-                            `SYS_PHASE_SNAP: phase_acc  <= 16'h8000;
+                            `SYS_PHASE_RST:  {phase_acc, phase_frac_c, phase_frac} <= {imm8, 8'h00, 9'h0};
+                            `SYS_PHASE_SNAP: {phase_acc, phase_frac_c, phase_frac} <= {16'h8000, 9'h0};
                             default: ;
                         endcase
                     end
@@ -1083,7 +1094,7 @@ module chronos4_core #(
                                 flag_edge_dir <= sel_vin_rise ? 1'b1 : 1'b0;
                                 prev_nrzi_pin <= sel_vin;
                                 if (cfg_auto_snap) begin
-                                    phase_acc <= 16'h8000;
+                                    {phase_acc, phase_frac_c, phase_frac} <= {16'h8000, 9'h0};
                                 end
                             end
                         end
@@ -1139,7 +1150,7 @@ module chronos4_core #(
                                 `CSR_PIN_CFG:   csr_pin_cfg   <= csr_inst_val[28:0];
                                 `CSR_OUT_MASK:  core_out_mask <= csr_inst_val[14:0];
                                 `CSR_OE_MASK:   core_oe_mask  <= csr_inst_val[7:0];
-                                `CSR_PHASE_INC: csr_phase_inc <= csr_inst_val[15:0];
+                                `CSR_PHASE_INC: csr_phase_inc <= csr_inst_val[23:0];
                                 `CSR_WAIT_TMO:  csr_wait_tmo      <= csr_inst_val[11:0];
                                 `CSR_CRC_POLY:  csr_crc_poly      <= csr_inst_val;
                                 `CSR_CRC_INIT:  csr_crc_init_ones <= |csr_inst_val;
@@ -1177,7 +1188,7 @@ module chronos4_core #(
                     `CSR_PIN_CFG:   csr_pin_cfg   <= hcsr_wdata[28:0];
                     `CSR_OUT_MASK:  core_out_mask <= hcsr_wdata[14:0];
                     `CSR_OE_MASK:   core_oe_mask  <= hcsr_wdata[7:0];
-                    `CSR_PHASE_INC: csr_phase_inc <= hcsr_wdata[15:0];
+                    `CSR_PHASE_INC: csr_phase_inc <= hcsr_wdata[23:0];
                     `CSR_WAIT_TMO:  csr_wait_tmo      <= hcsr_wdata[11:0];
                     `CSR_CRC_POLY:  csr_crc_poly      <= hcsr_wdata;
                     `CSR_CRC_INIT:  csr_crc_init_ones <= |hcsr_wdata;

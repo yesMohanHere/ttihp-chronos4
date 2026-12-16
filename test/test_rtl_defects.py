@@ -950,3 +950,71 @@ async def test_S1_control_other_csr_read_in_between(dut):
             await host.read_csr(0, CSR_MAP[names[i - 1]])
             got = await host.read_csr(0, CSR_MAP[name])
             assert got == value, f"control, host {name}: wrote {value:#x}, read {got:#x}"
+
+
+# ============================================================================
+# 24-bit NCO
+# ============================================================================
+def tick_distances(phase_inc: int, start: int, n: int) -> list:
+    """Cycles between the NCO start and tick 1, tick 1 and 2, ...
+
+    In cycle c the phase is start + c * inc + floor((c - 1) * frac / 256), in units of 1/65536 of
+    a tick period: carries out of the fraction count one cycle later.
+    """
+    inc, frac = phase_inc & 0xFFFF, phase_inc >> 16
+    ticks, c = [0], 0
+    while len(ticks) <= n:
+        c += 1
+        if start + c * inc + (c - 1) * frac // 256 >= len(ticks) << 16:
+            ticks.append(c)
+    return [b - a for a, b in zip(ticks, ticks[1:])]
+
+
+async def nco_mismatches(dut, cases) -> list:
+    """Toggle uo_out[1] on every tick and compare the distances with tick_distances()."""
+    host = await reset_dut(dut)
+    wrong = []
+    for phase_inc, init, start in cases:
+        await load(host, 0, f"out_toggle 0\n {init}\nl: wait_tick\n out_toggle 0\n jmp l")
+        await host.write_csr(0, CSR_MAP["PIN_CFG"], pack_pin_cfg(out_base=8))
+        await host.write_csr(0, CSR_MAP["OUT_MASK"], 1 << 8)
+        await host.write_csr(0, CSR_MAP["PHASE_INC"], phase_inc)
+        await host.read_csr(0, CSR_MAP["CRC_POLY"])     # keeps S1 out of this test
+        if (readback := await host.read_csr(0, CSR_MAP["PHASE_INC"])) != phase_inc:
+            wrong.append(f"PHASE_INC {phase_inc:#x} reads back as {readback:#x}")
+        mon = PinMonitor(dut).start()
+        await host.set_run(1)
+        await ClockCycles(dut.clk, 3000)
+        mon.stop()
+        got = [n for _, n in run_lengths(mon.bit(1))[1:-1]]
+        require(len(got) > 20, f"PHASE_INC {phase_inc:#x}: only {len(got)} ticks")
+        expected = tick_distances(phase_inc, start, len(got))
+        expected[0] += 2    # the first toggle comes 1 cycle before `init`, later ones 1 after the tick
+        if got != expected:
+            i = next(i for i, (a, b) in enumerate(zip(got, expected)) if a != b)
+            wrong.append(f"PHASE_INC {phase_inc:#x}, {init}: distance {i} is {got[i]}, "
+                         f"expected {expected[i]}")
+    return wrong
+
+
+@cocotb.test()
+async def test_nco_fraction_bits_add_finer_steps(dut):
+    """PHASE_INC[23:16] is a fraction below the 16-bit increment."""
+    wrong = await nco_mismatches(dut, [
+        # Within 3000 cycles each of these drifts at least one cycle away from the 16-bit value.
+        (0xFF0200, "phase_rst 0", 0),
+        (0x8002AB, "phase_rst 0x40", 0x40 << 8),
+        (0xC00333, "phase_snap", 0x80 << 8),
+    ])
+    assert not wrong, "NCO fraction: " + "; ".join(wrong)
+
+
+@cocotb.test()
+async def test_nco_control_16_bit_values_unchanged(dut):
+    """PHASE_INC values below 0x10000 give the ticks of the 16-bit NCO (this passes on 1a05849)."""
+    wrong = await nco_mismatches(dut, [
+        (0x1000, "phase_rst 0", 0),
+        (0x0666, "phase_rst 0x40", 0x40 << 8),
+        (0x0889, "phase_snap", 0x80 << 8),
+    ])
+    assert not wrong, "control: " + "; ".join(wrong)
