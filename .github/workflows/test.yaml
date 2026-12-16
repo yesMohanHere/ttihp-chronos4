@@ -123,20 +123,14 @@ jobs:
     needs: discover
     if: needs.discover.outputs.formal != '[]'
     runs-on: ubuntu-26.04
-    strategy:
-      fail-fast: false
-      matrix:
-        proof: ${{ fromJSON(needs.discover.outputs.formal) }}
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       - name: Install formal tools
-        run: sudo apt-get update && sudo apt-get install -y yosys bitwuzla
-      - name: Install SymbiYosys
-        run: |
-          git clone --depth 1 https://github.com/YosysHQ/sby.git "$RUNNER_TEMP/sby"
-          sudo make -C "$RUNNER_TEMP/sby" install
-      - name: Run ${{ matrix.proof }}
-        run: sby -f "${{ matrix.proof }}"
+        uses: YosysHQ/setup-oss-cad-suite@v4
+        with:
+          version: '2026-12-15'
+      - name: Run all formal proofs
+        run: for proof in *.sby; do sby -f "$proof"; done
         working-directory: formal
