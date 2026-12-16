@@ -54,9 +54,10 @@ def longest_run(bits):
 # Pins and firmware interface
 # ---------------------------------------------------------------------------
 
-async def capture_can_tx(dut, program, fifo_words, quiet=8000, limit=120_000):
-    """Run `program` on core 0 and record CAN_TX on every clock until the bus has been
-    recessive for `quiet` clocks, which is 13 bit times even at 125 kbit/s."""
+async def capture_can_tx(dut, program, fifo_words, idle=6000, quiet=8000, limit=120_000):
+    """Run `program` on core 0 and record CAN_TX on every clock. At 125 kbit/s (480 clocks
+    per bit), `idle` is longer than the 11 recessive bits needed before the first frame, and
+    `quiet` is longer than the 13 that follow the last one."""
     host = await reset_dut(dut)
     await host.write_imem(0, 0, program)
     await host.write_csr(0, CSR_MAP["PIN_CFG"], pack_pin_cfg(out_base=8))
@@ -73,14 +74,17 @@ async def capture_can_tx(dut, program, fifo_words, quiet=8000, limit=120_000):
 
     async def record():
         recessive = 0
-        while recessive < quiet and len(samples) < limit:
+        started = False
+        while len(samples) < limit and not (started and recessive >= quiet):
             await RisingEdge(dut.clk)
             level = (int(dut.uo_out.value) >> CAN_TX) & 1
             samples.append(level)
+            started = started or not level
             recessive = recessive + 1 if level else 0
 
     task = cocotb.start_soon(record())
     if fifo_words:
+        await ClockCycles(dut.clk, idle)
         await host.push_tx_fifo(0, fifo_words)
     await task
     return samples
