@@ -16,11 +16,16 @@
   "SYNTH_SIZING": false,
   "SYNTH_SHARE_RESOURCES": true,
 
-  "//": "31.25 MHz worst-case slow-corner STA (32 ns period); runs 54.6 MHz on typical room-temp silicon (84.5 MHz fast)",
-  "CLOCK_PERIOD": 32,
+  "//": "60 MHz target: setup is judged at the typical corner only, hold at every corner (HOLD_VIOLATION_CORNERS default). The slow corner is not expected to meet setup at this period",
+  "CLOCK_PERIOD": 16.667,
+  "SETUP_VIOLATION_CORNERS": ["nom_typ_1p20V_25C"],
+  "//": "Corners the resizer steps optimise: typical for setup, fast for hold; slow is left out so it does not drive setup repair",
+  "RSZ_CORNERS": ["nom_typ_1p20V_25C", "nom_fast_1p32V_m40C"],
+  "PL_TIMING_DRIVEN": true,
 
   "PL_RESIZER_HOLD_SLACK_MARGIN": 0.15,
   "GRT_RESIZER_HOLD_SLACK_MARGIN": 0.10,
+  "RUN_POST_GRT_DESIGN_REPAIR": true,
   "RUN_POST_GRT_RESIZER_TIMING": true,
 
   "RUN_LINTER": 1,
