@@ -158,6 +158,8 @@ jobs:
     needs: discover
     if: needs.discover.outputs.formal != '[]'
     runs-on: ubuntu-26.04
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v7
         with:
@@ -166,6 +168,7 @@ jobs:
         uses: YosysHQ/setup-oss-cad-suite@v4
         with:
           version: '2026-12-15'
+          github-token: ${{ github.token }}
       - name: Run all formal proofs
         working-directory: formal
         run: |
