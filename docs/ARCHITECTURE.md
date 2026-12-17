@@ -277,11 +277,12 @@ These were found by simulation, or read directly from the RTL or firmware.
 
 **Differences on the earlier version `1a05849`**
 
-The published layout is of commit `1a05849`. Its RTL differs from this document in these points. `chronos_asm.py --fallback` rejects programs that depend on the first four.
+The published layout is of commit `1a05849`. Its RTL differs from this document in these points. `chronos_asm.py --fallback` rejects programs that depend on the first five.
 - A branch *to* the loop-end instruction leaves the loop early.
 - A taken branch just before the loop end uses up one loop iteration.
 - A one-instruction loop runs only once if the `LOOP` instruction itself has a delay.
 - After a `LOOP_INF`, a later counted loop with a body of 1 or 2 instructions and no delay never ends. Only a core reset clears this, so reset a core before you load new firmware.
+- A `LOOP` or `LOOP_CANCEL` at the end of an armed loop, or just before it, comes too late: the old loop still jumps back.
 - Reserved `SHMEM` sub-operations hang the core.
 - A core's write to a full mailbox is dropped.
 - A host read of core 0's RX FIFO (`0x204`) can also discard a word from core 1's RX FIFO (`0x205`).
