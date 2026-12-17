@@ -1,105 +1,131 @@
-# CHRONOS Verification & Design Methodology
+# CHRONOS Verification and Physical Results
 
-This document details the multi-layered verification, synthesis, and physical sign-off methodology used to build and verify **CHRONOS** (`tt_um_chronos4`) for the Jane Street Protocol Emulator ASIC Competition.
+This document states what has been checked on `tt_um_chronos4`, how, and what has not. Known defects are listed in [ARCHITECTURE.md, section 9](ARCHITECTURE.md#9-known-limitations).
+
+**The physical results in section 5 and the gate-level result are for an earlier RTL, commit `1a05849`.** The RTL has changed since then and has not been laid out yet. The numbers come from the `gds` GitHub Actions run `49480640421`. The run page keeps the full log and the metrics file.
 
 ---
 
-## 1. Verification Architecture (Defense in Depth)
+## 1. Summary
 
-Because ASIC bugs cannot be patched in silicon after tapeout, CHRONOS was verified across **five independent layers**:
-
-| Layer | Tooling | Scope & Invariants Checked | Status |
+| Check | Tool | What it covers | Result |
 |---|---|---|---|
-| **1. Strict Static Lint** | Verilator 5.055 (`--lint-only -Wall`) | Zero width mismatches, zero latches, zero blocking-in-sequential (`BLKSEQ`), zero unused/undriven nets across all 8 RTL modules | **PASS (0 warnings)** |
-| **2. Formal Verification (k-Induction + Cover)** | SymbiYosys (SBY) + `bitwuzla` SMT | Mathematical proofs over all reachable states for `fifo_sync`, `pin_crossbar`, `shared_bus_trace`, and `crc_stuffer` | **PASS (4/4 proven)** |
-| **3. Constrained-Random Differential Fuzzing** | `tools/golden_sim.py` vs RTL (`cocotb`) | Independent Python golden ISA reference model vs CHRONOS RTL across randomized ALU, branch, 1/2-inst hardware loop, bitop, CRC-32, and Shared SRAM programs on both cores | **PASS (6/6 bit-exact)** |
-| **4. End-to-End Protocol Simulation** | `cocotb` 2.1 + Icarus Verilog 14 + official IHP SRAM behavioral models | Full TX↔RX protocol verification at 60 MHz for UART, SPI, I2C (with clock stretching), Low-Speed USB (1.5 Mbps), 10BASE-T Ethernet (10 Mbps), CAN, JTAG, Dual-Core Bridge, and Logic Analyzer Trace | **PASS (10/10 tests)** |
-| **5. Synthesis, Physical P&R & Gate-Level Sim** | Yosys + IHP 130nm `.lib`, Tiny Tapeout LibreLane (`ttihp27a`), KLayout DRC, Netgen LVS, Precheck, GL cocotb | `0.260 mm²` stdcells (`24.9%` of logic sea), `0/0/0` GRT overflow, `0` KLayout DRC, `0` LVS, `0` setup/hold across all 3 PVT corners (`35.4`/`56.8`/`87.2 MHz`), `5.47 mW`, **10/10 GL tests PASS** | **PASS (GDS + Precheck + GL 10/10)** |
+| Lint | Verilator 5.055, `--lint-only -Wall` | All 8 RTL files. Four lint waivers are in the source (`project.v`, `sram_bb.v`). | 0 warnings |
+| Formal | SymbiYosys with `bitwuzla` | `fifo_sync`, `pin_crossbar`, `shared_bus_trace`, `crc_stuffer`. **The cores and the host SPI are not formally verified.** | 4 of 4 proofs pass |
+| Random programs | `tools/golden_sim.py` against RTL | 6 fixed seeds, one core at a time | 6 of 6 match |
+| Protocol simulation | cocotb 2.1, Icarus Verilog, IHP SRAM models | 10 tests at 60 MHz | 10 of 10 pass |
+| RTL defect tests | cocotb | Loops, mailbox, host FIFO reads, reserved instructions, NCO, trace | 24 tests. All pass, but one is marked as an expected failure: tracing stalls the cores. |
+| Firmware at the pins | cocotb with independent decoders (section 4) | All 7 protocols, 73 tests | 73 of 73 pass |
+| Assembler | pytest, and random programs against RTL | Cycle counts and timing contracts | 133 of 133 cases pass |
+| Gate-level simulation | The 10 protocol tests on the post-layout netlist | Functional only: no back-annotated delays. The random test runs 2 programs instead of 6. | 10 of 10 pass |
+| Layout | LibreLane, KLayout, Netgen, Tiny Tapeout precheck | DRC, LVS, routing, static timing | See section 5 |
+
+A passing test shows that the tested path works. Several of these tests connect CHRONOS firmware to CHRONOS firmware, so a timing error that both ends tolerate is not caught. The tests in section 4 exist for that reason.
 
 ---
 
-## 2. Formal Verification Results (`formal/`)
+## 2. Formal Proofs (`formal/`)
 
-All formal proofs run in ~1 second using SymbiYosys + `bitwuzla` via full **k-induction (`mode prove`)**:
+All four use k-induction (`mode prove`), so they hold for every reachable state of the module, not just up to a fixed depth.
 
-1. **`formal/fifo_sync.sby`** (`prove` + `cover`):
-   - Proves `cnt <= DEPTH`, `empty == (cnt == 0)`, `full == (cnt == DEPTH)`, and `(wr_ptr - rd_ptr) == cnt[1:0]` for all reachable states.
-   - Uses an `(* anyconst *)` two-port data-integrity scoreboard (`f_const_addr`, `f_const_data`) with inductive invariant `mem[f_const_addr] == f_const_data` to mathematically prove that **any arbitrary 32-bit word pushed into the FIFO is read out bit-exact with no corruption or silent drops**, even under simultaneous push+pop when full.
-   - `cover` witnesses reachability of full, simultaneous push+pop-while-full, and end-to-end tracked-word delivery.
-2. **`formal/pin_crossbar.sby`** (`prove`):
-   - Proves rising and falling edge pulses are mutually exclusive on every virtual pin (`(vin_rise & vin_fall) == 0`).
-   - Proves **strict pin isolation**: if no core owns pin `p`, `vout[p] == 0` and `voe[p] == 0` regardless of arbitrary core outputs; if only Core 0 owns pin `p`, other cores can never perturb `vout[p]`.
-3. **`formal/shared_bus_trace.sby`** (`prove`):
-   - Proves **one-hot mutual exclusion** across all bus masters (Trace Engine, Host SPI, Cores): `(f_grants & (f_grants - 1)) == 0`.
-   - Proves **no spurious grants** (every grant implies an active request) and **work conservation** (if any master requests, some master is granted).
-   - Proves the 512×32 Shared SRAM never asserts `WEN` and `REN` simultaneously.
-4. **`formal/crc_stuffer.sby`** (`prove`):
-   - Proves `crc_final` is always strictly masked to the configured CRC width (`1..32` bits).
-   - Proves reset, `stuff_rst`, `stuff_lim == 0` disable, and `stuff_hit` run-counter reset invariants.
+1. **`fifo_sync`** (`prove` and `cover`): the count never exceeds the depth; `empty`, `full` and the pointers agree with the count; and any word *accepted* by the FIFO is read out unchanged. A push to a full FIFO without a simultaneous pop is dropped by design. The proof does not say that callers avoid this.
+2. **`pin_crossbar`**: a pin never reports a rising and a falling edge at once; a pin that no core owns is driven to 0 with its output enable off; a pin that only core 0 owns follows core 0 alone.
+3. **`shared_bus_trace`**: at most one master is granted at a time; every grant has a request; some master is granted whenever any master requests; the shared SRAM is never read and written at once. It does not prove fairness: the trace engine can hold the bus for a whole capture.
+4. **`crc_stuffer`**: the CRC output stays within the configured width, and the resets and the disabled state of the bit-stuffer behave as specified. It does not prove the CRC arithmetic, which the protocol tests check against reference values.
+
+> Run SymbiYosys from a local disk. On some network file systems it stops with `database is locked`.
 
 ---
 
-## 3. Protocol Simulation Results (`test/test.py`)
+## 3. Simulation Tests (`test/test.py`)
 
-All 10 cocotb tests run directly through the physical 4-pin **Host SPI loader** (`ui_in[2:0]`/`uo_out[0]`) and official **IHP `RM_IHPSG13_1P_*` SRAM behavioral models** at **60 MHz** (`16.666 ns` clock):
+Every test loads its program through the host SPI pins, as a real host would, and uses the IHP behavioural SRAM models. The clock is 60 MHz.
 
-| Test | Protocols / Features Exercised | Key Verified Outputs |
+| Test | What it exercises | What it checks |
 |---|---|---|
-| `test_01_host_spi_and_sram` | Host SPI Mode-0 burst R/W, both 256×32 IMEM SRAMs, 512×32 Shared SRAM, CSRs, Cycle Counter | `uio_oe == 0` post-reset; bit-exact R/W across all 4 KB SRAM |
-| `test_02_isa_loops_and_shmem` | 1-inst & 2-inst zero-overhead `LOOP`, 2-level nested `CALL`/`RET`, `STB`/`LDW` byte masking, `MOV_BITREV` | `123`, `0x1122EE44`, `0x80000001` |
-| `test_03_uart_full_duplex` | Core 0 UART TX ↔ Core 1 UART RX (1.5 Mbps NCO + `AUTO_SNAP`) | `['0x4a', '0x53', '0xa5', '0x55']` |
-| `test_04_spi_master_and_crc` | Core 0 SPI Mode-0 Master (10 MHz @ 60 MHz) + parallel `aux(tx)`/`aux(rx)` CRC-16-CCITT | MOSI `['0xa5','0x3c','0xf0']`, MISO `['0x5a','0xc3','0x0f']` |
-| `test_05_i2c_open_drain_clock_stretch` | True open-drain `VOE` side-set + 15-cycle target SCL clock stretching + ACK/NACK | `START`, `[0xA0, 0x6B]`, `ACK=0, NACK=1`, `STOP` |
-| `test_06_usb_low_speed_1p5mbps` | Core 0 USB LS TX ↔ Core 1 USB LS RX (1.5 Mbps, 40.00 cycles/bit) with `0xFF` & `0x843F` forcing **6-ones bit-stuffing** on both DATA and CRC-16 + SE0 EOP | `PID=0xC3`, `DATA=[0xFF, 0x5A]`, `CRC16=0x843F`, exact USB residue `0x4FFE`, EOP detected |
-| `test_07_ethernet_10baset_10mbps` | Core 0 10BASE-T TX ↔ Core 1 10BASE-T RX (**10.000 Mbps**, exact 6.000 cycles/bit Manchester, gapless auto-pull/auto-push, self-clocked RX + EOP timeout) | Payload `[0xDEADBEEF, 0xCAFEBABE, 0x4A414E45]`, IEEE 802.3 CRC-32 `FCS=0xAEAB96DE` (matches `zlib.crc32`), exact magic residue `0xDEBB20E3` |
-| `test_08_can_and_jtag` | Core 0 CAN TX (5-identical-bit stuffing + hardware CAN CRC-15) + Core 1 JTAG TAP Master concurrently | `CAN_CRC15=0x2E9C`, JTAG `TDI=0xA5`, `TMS=0x3C`, `TDO=0x5A` |
-| `test_09_multicore_bridge_and_logic_analyzer` | Dual-core concurrent bridge (`bridge_and_trace.asm` on Core 1 + `uart_tx.asm` on Core 0): UART RX → Shared SRAM logging → Cross-Core TX FIFO bridge + **512-sample Hardware Logic Analyzer Trace** triggered on magic byte `0xA5` | Shared SRAM log `[0x42, 0xA5]`, `trace_done=1`, `trace_tag=0xA5`, live waveform samples captured at `0x100..0x1FF` |
-| `test_10_differential_isa_fuzz` | Constrained-random differential verification (`tools/golden_sim.py` vs RTL across both cores) | 6/6 randomized programs matched `GoldenCore` bit-for-bit |
+| `test_01_host_spi_and_sram` | Host SPI, instruction and shared SRAM, CSRs, cycle counter | Output enables are 0 after reset; data reads back |
+| `test_02_isa_loops_and_shmem` | 1- and 2-instruction loops, two-level `CALL`/`RET`, byte writes, bit reverse | Results in SRAM and FIFO |
+| `test_03_uart_full_duplex` | UART TX on core 0 looped to UART RX on core 1 at 1.5 Mbaud | 4 bytes arrive |
+| `test_04_spi_master_and_crc` | SPI master, **mode 0**, 10 MHz, 3 single-byte transfers | MOSI, MISO and CRC-16 |
+| `test_05_i2c_open_drain_clock_stretch` | I2C write of an address and one data byte, with 15 cycles of clock stretching | START, STOP, both bytes, ACK and NACK |
+| `test_06_usb_low_speed_1p5mbps` | USB low-speed TX looped to RX, with bit-stuffing | PID, 2 data bytes, CRC-16, end of packet |
+| `test_07_ethernet_10baset_10mbps` | 10BASE-T TX looped to RX | 3 payload words, CRC-32 |
+| `test_08_can_and_jtag` | CAN transmit on core 0 and JTAG on core 1 | CAN CRC-15 value, JTAG TDI, TMS and TDO. It does not check a complete CAN frame. |
+| `test_09_multicore_bridge_and_logic_analyzer` | UART received by core 1, logged to SRAM and forwarded to core 0, with a trace triggered by byte `0xA5` | Logged bytes, trace done, tag, and at least one non-zero word among the first 8 samples. The trace base is `0x100`, so it captures **256 samples**. |
+| `test_10_differential_isa_fuzz` | 6 random programs of about 35 operations | Final results match the Python model. Programs contain no branches inside loops, and cycle counts are not compared. |
+
+Not covered by any test here: SPI or I2C target operation, and a full 512-sample trace.
 
 ---
 
-## 4. Synthesis, Silicon Area & Physical Design Convergence
+## 4. Firmware Checked at the Pins (`test/test_fw_*.py`)
 
-Mapped with Yosys 0.71 directly against the IHP 130nm `sg13g2_stdcell_typ_1p20V_25C.lib` (same cell geometry as SG13CMOS5L):
+Each protocol has a decoder in `test/pinmon/` that is written from the protocol's specification and knows nothing about the firmware. It reads the pins, checks the bits and the timing, and is itself tested against correct and deliberately corrupted waveforms.
 
-| Resource | Measured Area / Count | Share of `8x4` Die (`1.225 mm²`) |
+| Module | Tests | What the firmware is checked for |
 |---|---|---|
-| `2 × RM_IHPSG13_1P_256x32_c2_bm_bist` (IMEM0..1) | `0.099 mm²` (2 KB) | 8.1% |
-| `1 × RM_IHPSG13_1P_512x32_c2_bm_bist` (Shared SRAM) | `0.080 mm²` (2 KB) | 6.5% |
-| `2 × chronos4_core` (unified writeback, 4×4-deep FIFOs, 2 CRC/Stuffers) | `0.216 mm²` | 17.6% |
-| `host_spi` + `shared_bus_trace` + `pin_crossbar` | `0.042 mm²` | 3.4% |
-| **Total Standard Cells** (`1,952` FFs) | **`0.260 mm²`** | **21.2% of die (`24.9%` of open logic sea)** |
-| **Total Silicon Footprint (3 SRAMs + Logic)** | **`0.439 mm²`** | **35.8% total utilization** |
+| `test_fw_can` | 20 | Stuffing including the CRC field, equal bit times, end of frame, 0 to 8 data bytes, 125 kbit/s to 1 Mbit/s |
+| `test_fw_eth` | 11 | Preamble, Manchester timing, CRC, gap between frames, receiver at ±5 ns of jitter |
+| `test_fw_usb` | 13 | Exactly 40 clocks per bit, stuffing, CRC, end of packet, output enable |
+| `test_fw_i2c` | 11 | I2C timing limits at 100 and 400 kHz, reads, writes, repeated START, ACK and NACK, clock stretching |
+| `test_fw_spi` | 6 | Modes 0 to 3, chip select across bytes, stable data at the sampling edge, receive path |
+| `test_fw_uart` | 10 | 9600 baud to 2 Mbaud, receiver with a sender 4% fast or slow |
+| `test_fw_jtag` | 2 | TDI and TMS stable while TCK is high, TDO from a target that changes it on the falling edge |
 
-### Final Post-P&R Silicon Sign-Off Metrics (Tiny Tapeout `ttihp27a`, IHP SG13CMOS5L)
+The counts include the tests of the decoders themselves.
 
-| Sign-Off Check | Final Measured Result |
+Receivers were also measured at larger clock offsets and jitter. Results that fall short of a standard are in [ARCHITECTURE.md, section 9](ARCHITECTURE.md#9-known-limitations).
+
+---
+
+## 5. Physical Results (commit `1a05849`)
+
+### Timing (static timing analysis, `CLOCK_PERIOD = 32 ns`)
+
+| Corner | Maximum clock | Worst setup slack | Worst hold slack |
+|---|---|---|---|
+| `nom_slow_1p08V_125C` | 35.40 MHz | 1.29 ns | 0.71 ns |
+| `nom_typ_1p20V_25C` | 56.85 MHz | 10.48 ns | 0.35 ns |
+| `nom_fast_1p32V_m40C` | 87.24 MHz | 15.87 ns | 0.14 ns |
+
+The maximum clock covers paths between registers only. The setup slack also covers paths from the input pins, which are slower.
+
+There are no setup or hold violations at 32 ns (31.25 MHz). **60 MHz is not met at the typical or slow corner.**
+
+The same report contains electrical design-rule warnings that remain in the layout: **292 max-slew, 31 max-capacitance and 16 max-fanout violations** (worst corner). These are reliability and margin warnings, separate from DRC.
+
+### Area, routing and power
+
+| Item | Result |
 |---|---|
-| **Global Routing (`GRT-0096`)** | `Metal2` `42.23%`, `Metal3` `54.09%`, `Metal4` `8.76%` — **`0 / 0 / 0` overflow** (`36.7%` total) |
-| **Detailed Routing (`OpenROAD.DRT`)** | **`0` DRC violations**, `1.782 m` wirelength, `195,143` vias, `0` antennas, `0` disconnected pins |
-| **Multi-Corner STA (`CLOCK_PERIOD = 32 ns`)** | `nom_slow_1p08V_125C`: **`35.40 MHz`** (`0` viol) · `nom_typ_1p20V_25C`: **`56.85 MHz`** (`0` viol) · `nom_fast_1p32V_m40C`: **`87.24 MHz`** (`0` viol) |
-| **Hold Timing (All 3 Corners)** | **`0` hold violations** (`fast`, `typ`, `slow`) |
-| **IR Drop & Power (`OpenROAD.IRDropReport`)** | **`5.47 mW`**, `1.20 V` supply / `1.20 V` worst-case (`~0 mV` drop), `0` `PSM-0043`/`PSM-0069` errors |
-| **LVS (`Netgen.LVS`)** | **CLEAN (`0` LVS errors)** |
-| **Tiny Tapeout Precheck (Full KLayout SG13CMOS5L DRC)** | **PASS (`0` DRC violations across `5,689,878` polygons, `1,225,257.06 µm²`)** |
-| **Gate-Level Simulation (`gl_test`)** | **10/10 PASS (`FAIL=0, SKIP=0`, `226.7 s`)** on post-P&R `gate_level_netlist.v` + IHP SRAM models |
-| **Interactive 3D GDS Viewer** | [https://yesmohanhere.github.io/ttihp-chronos4/](https://yesmohanhere.github.io/ttihp-chronos4/) |
+| Standard cells after synthesis | 0.265 mm² |
+| Standard cells after layout (without fill) | 0.340 mm², 25,955 cells, of which 1,942 are flip-flops and 5,318 are timing-repair buffers |
+| SRAM macros | 0.179 mm² |
+| Core utilization | 42.9% including macros, 33.0% for standard cells alone |
+| Global routing use | Metal2 42.23%, Metal3 54.09%, Metal4 8.76%, no overflow |
+| Detailed routing | 0 DRC errors, 1.782 m of wire, 195,143 vias, 0 antenna violations |
+| Estimated power | 5.46 mW (tool estimate, not a measurement) |
+| Estimated supply drop | 0.12 mV on `VPWR`, 0.13 mV on `VGND`, typical corner |
 
-Physical design iterations through Tiny Tapeout's LibreLane flow on **IHP SG13CMOS5L** directly shaped the final silicon architecture:
-1. **Datapath Refactoring:** Early Yosys profiling caught dynamic pin-indexed loops synthesizing 66 chained barrel shifters/core (unified into masked shifts) and 4× duplicated register-file writeback muxes/adders (unified into a single writeback port and shared 32-bit adder).
-2. **Eliminating ABC Pre-Placement Buffer Bloat:** LibreLane synthesis logs revealed default/`AREA 3` ABC `100k` wireload buffering inserting 36,163 redundant buffers (`+0.35 mm²`); switching to `SYNTH_STRATEGY: "AREA 2"` with `SYNTH_ABC_BUFFERING: false` and `SYNTH_SIZING: false` cut standard-cell area by ~43%, letting OpenROAD's placement-aware Resizer handle real buffering.
-3. **Solving 3-Metal (`Metal3` Horizontal) Routing & Non-Convex Macro Channels:** SG13CMOS5L provides only 3 signal routing layers (`Metal2`–`Metal4`, with `Metal3` as the sole horizontal layer). Iterative P&R experiments showed:
-   - 4 cores + 5 SRAMs (`146%` Metal3) and 3 cores + 4 SRAMs (`101%` Metal3) exceeded 3-metal capacity.
-   - Right-sizing to **2 full cores + 3 hard SRAMs (4 KB)** with 4-deep FIFOs brought global Metal3 demand to ~`68%`, but any non-convex macro layout (a top macro creating a tunnel mouth, or the taller `191 µm` `512×32` `shram` sitting between standard-cell regions) caused `FastRoute` overflow to cut horizontally across `shram` on `Metal4` into internal power columns.
-   - Placing all 3 SRAMs in a **monotonic orthogonally-convex bottom-left staircase** (`shram` at `3.36`, `imem0` at `430.48`, `imem1` at `857.60`, `10.48 µm` gaps `< 2 × 6.0 µm` halo) with `GRT_ADJUSTMENT: 0.20`, `GRT_MACRO_EXTENSION: 1`, `Metal2`–`Metal4` macro `ROUTING_OBSTRUCTIONS`, and `SramClassic` LEF gap trimming (`trim_sram_lef.py`) dropped global routing overflow to **`0 / 0 / 0`** and converged cleanly to **0 DRC, 0 LVS, 0 timing violations, Precheck PASS, and 10/10 Gate-Level Sim PASS**.
+### Sign-off checks
+
+| Check | Result |
+|---|---|
+| LVS (Netgen) | 0 errors |
+| Tiny Tapeout precheck, including KLayout DRC | Pass |
+| Gate-level simulation | 10 of 10 pass |
+| Power-grid connectivity | All shapes on `VPWR` and `VGND` connected at the IR-drop step. An earlier step reports 12,617 violations; see [why that is expected](ARCHITECTURE.md#two-power-grid-details-that-look-alarming-but-are-not). |
+
+The layout can be viewed at [yesmohanhere.github.io/ttihp-chronos4](https://yesmohanhere.github.io/ttihp-chronos4/).
+
+### Choices that made the layout work
+
+- **Two cores and three SRAMs.** The process has three signal routing layers, and only Metal3 runs horizontally.
+- **SRAMs in one row on the bottom edge,** so that no routing between standard cells has to cross a macro.
+- **Buffering left to placement.** `SYNTH_ABC_BUFFERING` and `SYNTH_SIZING` are off, so that buffers are added after placement, when wire lengths are known.
 
 ---
 
-## 5. Use of AI Tools (Transparency Disclosure)
+## 6. Use of AI Tools
 
-Per the competition FAQ, AI-assisted coding and verification workflows were used interactively during architecture exploration, RTL authoring, assembler/firmware development, and verification testbench generation. Every architectural invariant, timing budget, and bug fix was independently verified using deterministic open-source EDA tools:
-- **Verilator** for strict static linting,
-- **Yosys + IHP 130nm Liberty** for real silicon area measurement and hotspot refactoring,
-- **SymbiYosys + Bitwuzla** for unbounded k-induction formal proofs (which caught an initial reset-step assertion gap and enforced exact inductive invariants),
-- **Constrained-random differential fuzzing** against an independent Python ISA model, and
-- **Cycle-accurate cocotb protocol simulations** against official IHP SRAM behavioral models (which caught a real Host SPI synchronizer setup margin issue, a trace-buffer wraparound bug, and a 22-cycle USB bit-stuffing sample-point offset).
+AI assistants were used for architecture exploration, RTL, firmware, the assembler, tests and documentation. Their output was checked with the tools listed in section 1. Those checks have limits, which this document states, and later reviews did find defects that the original tests had missed.
