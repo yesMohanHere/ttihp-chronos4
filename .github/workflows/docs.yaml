@@ -13,6 +13,10 @@ jobs:
         with:
           submodules: recursive
 
+      - name: Drop the unreliable Microsoft apt source
+        # It returns 403 at random, which fails apt-get update inside the docs action.
+        run: grep -rls packages.microsoft.com /etc/apt/sources.list.d | xargs -r sudo rm -fv
+
       - name: Build docs
         uses: TinyTapeout/tt-gds-action/docs@ttihp27a
         with:
