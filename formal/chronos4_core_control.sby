@@ -1,7 +1,7 @@
 # Control properties of chronos4_core: these pass on 1a05849.
 # Run one task at a time: sby -f chronos4_core_control.sby <task>
 #
-# Controls for any RTL:
+# All tasks are meant to pass on any correct RTL; CI runs every one of them.
 #   basic  full induction proof, nothing excluded: DELAY and loop cycle timing,
 #          2-cycle taken branch, nothing executes after HALT, the executed word is
 #          the one stored at its address. Its helper invariants (INV_PIPE) name the
@@ -10,13 +10,10 @@
 #          defect excluded. Bounded, no helper invariants.
 #   cover  under the exclusions of flow, the interesting loops run to completion
 #   trig   without exclusions, every excluded situation is reachable
-# Only for 1a05849:
-#   flow_1a05849  flow as a full induction proof. INV_LOOP describes how that RTL
-#          counts loop ends when it fetches them, so RTL that counts at execution
-#          fails these helpers (i_*) although the property (a_flow) holds.
+# The unbounded proof of flow, valid only for 1a05849, is run by hand:
+# chronos4_core_full/chronos4_core_1a05849.sby.
 [tasks]
 basic safety
-flow_1a05849 safety
 flow bounded
 cover reach
 trig reach
@@ -34,7 +31,6 @@ smtbmc yices
 
 [script]
 basic: read_verilog -sv -formal -mem2reg -DP_BASIC -DINV_PIPE chronos4_core_props.sv
-flow_1a05849:  read_verilog -sv -formal -mem2reg -DP_FLOW -DINV_PIPE -DINV_LOOP -DNO_R1 -DNO_R2 -DNO_BREND -DNO_R3 -DNO_S2 -DNO_REPL -DNO_CANCEL chronos4_core_props.sv
 flow:  read_verilog -sv -formal -mem2reg -DP_FLOW -DNO_R1 -DNO_R2 -DNO_BREND -DNO_R3 -DNO_S2 -DNO_REPL -DNO_CANCEL chronos4_core_props.sv
 cover: read_verilog -sv -formal -mem2reg -DP_COVER -DCOVER_LOOPS -DSIMPLE_RUN -DPROGRAM_ROM -DNO_R1 -DNO_R2 -DNO_BREND -DNO_R3 -DNO_S2 -DNO_REPL -DNO_CANCEL chronos4_core_props.sv
 trig:  read_verilog -sv -formal -mem2reg -DP_COVER -DCOVER_TRIGGERS -DPROGRAM_ROM chronos4_core_props.sv
@@ -47,8 +43,6 @@ flatten
 check -assert
 basic: select -assert-count 2 w:u_core.wb_data w:u_core.alu_res
 basic: cutpoint w:u_core.wb_data w:u_core.alu_res
-flow_1a05849: select -assert-count 2 w:u_core.wb_data w:u_core.alu_res
-flow_1a05849: cutpoint w:u_core.wb_data w:u_core.alu_res
 flow: select -assert-count 2 w:u_core.wb_data w:u_core.alu_res
 flow: cutpoint w:u_core.wb_data w:u_core.alu_res
 prep -top chronos4_core_props

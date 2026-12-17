@@ -8,7 +8,7 @@
 //
 //   INV_PIPE  delay counter and valid flags (used by "basic")
 //   INV_LOOP  fetch addresses, loop registers and call stack of 1a05849, which
-//             decides the wrap when the loop-end address is fetched (used by "flow_1a05849")
+//             decides the wrap when the loop-end address is fetched (used by chronos4_core_1a05849.sby)
 
 `ifdef INV_PIPE
     (* hierconn *) wire [11:0] \u_core.delay_cnt ;

@@ -1,0 +1,34 @@
+# Only for the RTL of 1a05849, run by hand and not by CI:
+#   cd formal/chronos4_core_full && sby -f chronos4_core_1a05849.sby
+#
+# The next-PC property of task "flow" in ../chronos4_core_control.sby, as a full
+# induction proof. INV_LOOP describes how that RTL counts loop ends when it fetches
+# them, so RTL that counts at execution fails these helpers (i_*) by design although
+# the property (a_flow) holds.
+[options]
+mode prove
+depth 4
+
+[engines]
+smtbmc yices
+
+[script]
+read_verilog -sv -formal -mem2reg -DP_FLOW -DINV_PIPE -DINV_LOOP -DNO_R1 -DNO_R2 -DNO_BREND -DNO_R3 -DNO_S2 -DNO_REPL -DNO_CANCEL chronos4_core_props.sv
+read_verilog -formal -mem2reg chronos4_core.v chronos4_core_stubs.v
+hierarchy -check -top chronos4_core_props
+proc
+# Probes connect here, by name. After this an unconnected probe or port is an
+# error, not a free value: the log must contain no "has no driver" warning.
+flatten
+check -assert
+select -assert-count 2 w:u_core.wb_data w:u_core.alu_res
+cutpoint w:u_core.wb_data w:u_core.alu_res
+prep -top chronos4_core_props
+check -assert
+
+[files]
+../../src/chronos4_core.v
+../../src/chronos4_defs.vh
+../chronos4_core_props.sv
+../chronos4_core_inv.svh
+../chronos4_core_stubs.v

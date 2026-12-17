@@ -1,0 +1,54 @@
+# Full-depth version of ../chronos4_core_loops.sby, run by hand and not by CI. It takes
+# about two hours on RTL that follows the loop rules:
+#   cd formal/chronos4_core_full && sby --sequential -f chronos4_core_loops.sby
+# One task alone: sby -f chronos4_core_loops.sby <task>
+#
+# Same property files, defines and tasks (described there) as the CI version; only the
+# depth differs. Change a [script] line in both files. The reachability task "cover" has
+# no short version, so it is only in the CI file.
+[tasks]
+r1
+r2
+brend
+r3
+s2
+repl
+cancel
+count
+all
+
+[options]
+mode bmc
+depth 16
+
+[engines]
+smtbmc yices
+
+[script]
+r1:     read_verilog -sv -formal -mem2reg -DP_FLOW -DPROGRAM_ROM -DSIMPLE_RUN -DNO_R2 -DNO_BREND -DNO_R3 -DNO_S2 -DNO_REPL -DNO_CANCEL chronos4_core_props.sv
+r2:     read_verilog -sv -formal -mem2reg -DP_FLOW -DPROGRAM_ROM -DSIMPLE_RUN -DNO_R1 -DNO_BREND -DNO_R3 -DNO_S2 -DNO_REPL -DNO_CANCEL chronos4_core_props.sv
+brend:  read_verilog -sv -formal -mem2reg -DP_FLOW -DPROGRAM_ROM -DSIMPLE_RUN -DNO_R1 -DNO_R2 -DNO_R3 -DNO_S2 -DNO_REPL -DNO_CANCEL chronos4_core_props.sv
+r3:     read_verilog -sv -formal -mem2reg -DP_FLOW -DPROGRAM_ROM -DSIMPLE_RUN -DNO_R1 -DNO_R2 -DNO_BREND -DNO_S2 -DNO_REPL -DNO_CANCEL chronos4_core_props.sv
+s2:     read_verilog -sv -formal -mem2reg -DP_FLOW -DPROGRAM_ROM -DSIMPLE_RUN -DNO_R1 -DNO_R2 -DNO_BREND -DNO_R3 -DNO_REPL -DNO_CANCEL chronos4_core_props.sv
+repl:   read_verilog -sv -formal -mem2reg -DP_FLOW -DPROGRAM_ROM -DSIMPLE_RUN -DNO_R1 -DNO_R2 -DNO_BREND -DNO_R3 -DNO_S2 -DNO_CANCEL chronos4_core_props.sv
+cancel: read_verilog -sv -formal -mem2reg -DP_FLOW -DPROGRAM_ROM -DSIMPLE_RUN -DNO_R1 -DNO_R2 -DNO_BREND -DNO_R3 -DNO_S2 -DNO_REPL chronos4_core_props.sv
+count:  read_verilog -sv -formal -mem2reg -DP_COUNT -DPROGRAM_ROM -DSIMPLE_RUN -DNO_R1 -DNO_R2 -DNO_BREND -DNO_R3 -DNO_S2 -DNO_REPL -DNO_CANCEL chronos4_core_props.sv
+all:   read_verilog -sv -formal -mem2reg -DP_FLOW -DP_BASIC -DP_COUNT chronos4_core_props.sv
+read_verilog -formal -mem2reg chronos4_core.v chronos4_core_stubs.v
+hierarchy -check -top chronos4_core_props
+proc
+# Probes connect here, by name. After this an unconnected probe or port is an
+# error, not a free value: the log must contain no "has no driver" warning.
+flatten
+check -assert
+all: select -assert-count 2 w:u_core.wb_data w:u_core.alu_res
+all: cutpoint w:u_core.wb_data w:u_core.alu_res
+prep -top chronos4_core_props
+check -assert
+
+[files]
+../../src/chronos4_core.v
+../../src/chronos4_defs.vh
+../chronos4_core_props.sv
+../chronos4_core_inv.svh
+../chronos4_core_stubs.v

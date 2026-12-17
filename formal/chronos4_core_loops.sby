@@ -19,23 +19,32 @@
 #   cover  a 3-iteration loop can complete in a program where a trigger occurred.
 #          Reachability only: it passes on 1a05849 too and does not show a fix.
 #
-# Results are BOUNDED at the depth below. For an unbounded result on final RTL, add
-# its loop registers to chronos4_core_inv.svh and run "all" with mode prove.
+# CI runs every task here, so the depths are short: steps 0 to depth-1 are checked, and
+# on 1a05849 the tasks fail at step 6 (repl, cancel, count, all), 7 (r3), 8 (r1),
+# 9 (r2) and 10 (brend, s2). Each depth checks at least two more steps. The same tasks at
+# depth 16 are in chronos4_core_full/chronos4_core_loops.sby, run by hand.
+#
+# Results are BOUNDED at these depths. For an unbounded result on final RTL, add its
+# loop registers to chronos4_core_inv.svh and run "all" with mode prove.
 [tasks]
-r1 safety
-r2 safety
-brend safety
-r3 safety
-s2 safety
-repl safety
-cancel safety
-count safety
-all safety
+r1 defect
+r2 defect
+brend defect
+r3 defect
+s2 defect
+repl defect
+cancel defect
+count
+all
 cover reach
 
 [options]
-safety: mode bmc
-safety: depth 16
+defect: mode bmc
+defect: depth 13
+count: mode bmc
+count: depth 14
+all: mode bmc
+all: depth 12
 reach: mode cover
 reach: depth 24
 
