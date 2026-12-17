@@ -2,8 +2,10 @@ name: test
 
 on:
   push:
+    # Only the long-lived branches: task branches are tested through pull_request.
     branches:
       - main
+      - integration
   pull_request:
   workflow_dispatch:
 
@@ -49,7 +51,20 @@ jobs:
           submodules: recursive
           fetch-depth: 0
       - name: Install iverilog
-        run: sudo apt-get update && sudo apt-get install -y iverilog
+        env:
+          APT_PACKAGE: iverilog
+        run: &apt-install |
+          # packages.microsoft.com returns 403 at random and nothing here needs it.
+          grep -rls packages.microsoft.com /etc/apt/sources.list.d | xargs -r sudo rm -fv
+          for attempt in 1 2 3; do
+            if sudo apt-get update && sudo apt-get install -y "$APT_PACKAGE"; then
+              exit 0
+            fi
+            echo "::warning::apt attempt $attempt of 3 failed"
+            sleep $((attempt * 10))
+          done
+          echo "::error::could not install $APT_PACKAGE"
+          exit 1
       - uses: actions/setup-python@v7
         with:
           python-version: '3.11'
@@ -61,6 +76,14 @@ jobs:
           make -C test COCOTB_TEST_MODULES=${{ matrix.module }} \
             SIM_BUILD=sim_build/${{ matrix.module }} \
             COCOTB_RESULTS_FILE=results-${{ matrix.module }}.xml
+      - name: Upload results and waveform
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: cocotb-${{ matrix.module }}
+          path: |
+            test/results-${{ matrix.module }}.xml
+            test/tb.fst
 
   firmware:
     needs: discover
@@ -76,7 +99,9 @@ jobs:
           submodules: recursive
           fetch-depth: 0
       - name: Install iverilog
-        run: sudo apt-get update && sudo apt-get install -y iverilog
+        env:
+          APT_PACKAGE: iverilog
+        run: *apt-install
       - uses: actions/setup-python@v7
         with:
           python-version: '3.11'
@@ -91,6 +116,14 @@ jobs:
             COCOTB_TEST_MODULES=${{ matrix.module }} \
             SIM_BUILD=sim_build/fallback-${{ matrix.module }} \
             COCOTB_RESULTS_FILE=results-fallback-${{ matrix.module }}.xml
+      - name: Upload results and waveform
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: firmware-fallback-${{ matrix.module }}
+          path: |
+            test/results-fallback-${{ matrix.module }}.xml
+            test/tb.fst
 
   unit:
     runs-on: ubuntu-26.04
@@ -100,7 +133,7 @@ jobs:
         with:
           python-version: '3.11'
       - name: Install pytest
-        run: pip install pytest
+        run: pip install -r test/requirements.txt
       - name: Run unit tests when present
         shell: bash
         run: |
@@ -115,7 +148,9 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: Install Verilator
-        run: sudo apt-get update && sudo apt-get install -y verilator
+        env:
+          APT_PACKAGE: verilator
+        run: *apt-install
       - name: Lint RTL
         run: verilator --lint-only -Wall -Isrc src/sram_bb.v src/fifo_sync.v src/crc_stuffer.v src/pin_crossbar.v src/chronos4_core.v src/shared_bus_trace.v src/host_spi.v src/project.v --top-module tt_um_chronos4
 
@@ -132,5 +167,15 @@ jobs:
         with:
           version: '2026-12-15'
       - name: Run all formal proofs
-        run: for proof in *.sby; do sby -f "$proof"; done
         working-directory: formal
+        run: |
+          failed=()
+          for proof in *.sby; do
+            echo "::group::$proof"
+            sby -f "$proof" || failed+=("$proof")
+            echo "::endgroup::"
+          done
+          if (( ${#failed[@]} )); then
+            echo "::error::failed proofs: ${failed[*]}"
+            exit 1
+          fi
